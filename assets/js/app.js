@@ -48,6 +48,13 @@ let currentPost = null;
 let currentComments = [];
 let currentCommentsError = null;
 
+/** 多种登录方式的临时状态（发码结果与倒计时） */
+const authUi = {
+  tab: 'phone',
+  pending: { phone: null, email: null },
+  cooldownUntil: { phone: 0, email: 0 },
+};
+
 /* ------------------------------------------------------------------ */
 /* 通用 UI 辅助                                                        */
 /* ------------------------------------------------------------------ */
@@ -256,37 +263,42 @@ async function refreshRoles() {
 
 async function bootAuth() {
   if (!cloud) return;
+  const url = new URL(location.href);
+  const hasCallbackParams = url.searchParams.has('code') || url.searchParams.has('error');
+  const provider = url.searchParams.get('provider');
   let callback = { data: null, error: null };
-  try {
-    callback = await cloud.auth.handleWorkBuddyCallback();
-  } catch (error) {
-    console.error('[blog] auth callback error', error);
-    callback = { data: null, error: { message: '登录回调处理失败，请重试。' } };
+
+  // 第三方登录回调分发：按 provider 调用对应处理器，避免把另一种方式的回调当成失败
+  if (hasCallbackParams) {
+    if (provider !== 'workbuddy' && provider !== 'wechat') {
+      callback = {
+        data: null,
+        error: { message: '授权回调缺少有效的登录方式，请重新登录。' },
+      };
+    } else {
+      try {
+        callback =
+          provider === 'workbuddy'
+            ? await cloud.auth.handleWorkBuddyCallback()
+            : await cloud.auth.handleWechatWebCallback();
+      } catch (error) {
+        console.error('[blog] auth callback error', error);
+        callback = { data: null, error: { message: '登录回调处理失败，请重试。' } };
+      }
+    }
   }
 
-  const url = new URL(location.href);
-  const hadAuthParams = ['code', 'state', 'provider', 'error'].some((key) =>
-    url.searchParams.has(key)
-  );
-
   if (callback?.error) {
-    state.authNotice = callback.error.message || '登录失败，请重试。';
+    state.authNotice = friendlyAuthError(callback.error, provider) || '登录失败，请重试。';
     cleanAuthParams(url);
     history.replaceState(null, '', `${url.pathname}${url.search}#/login`);
   } else if (callback?.data) {
     cleanAuthParams(url);
-    let returnHash = '#/';
-    try {
-      const saved = sessionStorage.getItem('yb_login_return');
-      sessionStorage.removeItem('yb_login_return');
-      if (saved && saved.startsWith('#/') && !saved.startsWith('#/login')) returnHash = saved;
-    } catch (e) {
-      /* 忽略 */
-    }
+    const returnHash = takeLoginReturn();
     history.replaceState(null, '', `${url.pathname}${url.search}${returnHash}`);
     state.authNotice = null;
     state.pendingLoginToast = true;
-  } else if (hadAuthParams) {
+  } else if (hasCallbackParams) {
     cleanAuthParams(url);
     history.replaceState(null, '', `${url.pathname}${url.search}${url.hash || '#/'}`);
   }
@@ -298,31 +310,235 @@ async function bootAuth() {
   }
 }
 
-async function startLogin() {
-  if (!cloud) return;
-  const button = document.getElementById('wb-login-btn');
-  const errorEl = document.getElementById('login-error');
-  showFormError(errorEl, '');
-  state.authNotice = null;
+/* ------------------------------ 多种登录方式 ------------------------------ */
 
+const OTP_COOLDOWN_MS = 60_000;
+
+function takeLoginReturn() {
+  try {
+    const saved = sessionStorage.getItem('yb_login_return');
+    sessionStorage.removeItem('yb_login_return');
+    if (saved && saved.startsWith('#/') && !saved.startsWith('#/login')) return saved;
+  } catch (e) {
+    /* 忽略 */
+  }
+  return '#/';
+}
+
+function friendlyAuthError(error, context) {
+  const raw = String(error?.message || error || '').trim();
+  if (!raw) return '';
+  if (/未打开微信登录|未开启微信登录|wechat.*(disabled|not enabled|not open)/i.test(raw)) {
+    return '微信登录尚未开启。请站长在云服务管理面板中启用「微信登录」后再试。';
+  }
+  if (/未开启|未打开|provider.*(disabled|not enabled)|login.*disabled/i.test(raw)) {
+    if (context === 'wechat') return '微信登录尚未开启，请站长在云服务管理面板中启用后再试。';
+    if (context === 'phone') return '手机号验证码登录尚未开启，请站长在云服务管理面板中启用后再试。';
+    if (context === 'email') return '邮箱验证码登录尚未开启，请站长在云服务管理面板中启用后再试。';
+  }
+  return raw;
+}
+
+function showLoginError(message) {
+  state.authNotice = message || null;
+  const el = document.getElementById('login-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function clearLoginError() {
+  showLoginError('');
+}
+
+function setFieldError(channel, message) {
+  const el = document.getElementById(`otp-${channel}-field-error`);
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function validateRecipient(channel, raw) {
+  const value = String(raw || '').trim();
+  if (channel === 'phone') {
+    if (!/^1\d{10}$/.test(value)) return { error: '请输入正确的 11 位手机号' };
+    return { value };
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return { error: '请输入正确的邮箱地址' };
+  return { value };
+}
+
+async function startOAuth(provider, button) {
+  if (!cloud) return;
+  clearLoginError();
   if (location.hash && !location.hash.startsWith('#/login')) rememberLoginReturn();
-  setButtonBusy(button, true, '正在跳转到 WorkBuddy…');
+  setButtonBusy(button, true, provider === 'wechat' ? '正在前往微信…' : '正在跳转到 WorkBuddy…');
 
   try {
     const { data, error } = await cloud.auth.signInWithOAuth({
-      provider: 'workbuddy',
+      provider,
       redirectTo: new URL('/', location.origin).toString(),
     });
     if (error) throw error;
     if (!data || !data.url) throw new Error('未能获取授权地址，请稍后重试。');
     location.assign(data.url);
   } catch (error) {
-    console.error('[blog] sign-in failed', error);
+    console.error(`[blog] ${provider} sign-in failed`, error);
     setButtonBusy(button, false);
-    const message = error?.message || '登录发起失败，请稍后重试。';
-    state.authNotice = message;
-    showFormError(errorEl, message);
+    const message = friendlyAuthError(error, provider) || '登录发起失败，请稍后重试。';
+    showLoginError(message);
   }
+}
+
+function applyOtpCooldown(channel) {
+  const button = document.querySelector(`[data-send-otp="${channel}"]`);
+  if (!button) return;
+  if (button.dataset.timerId) {
+    clearInterval(Number(button.dataset.timerId));
+    delete button.dataset.timerId;
+  }
+  const remaining = Math.ceil(((authUi.cooldownUntil[channel] || 0) - Date.now()) / 1000);
+  if (remaining <= 0) {
+    button.disabled = false;
+    button.textContent = '获取验证码';
+    return;
+  }
+  button.disabled = true;
+  button.textContent = `重新获取（${remaining}s）`;
+  const timer = window.setInterval(() => {
+    const left = Math.ceil((authUi.cooldownUntil[channel] - Date.now()) / 1000);
+    if (left <= 0) {
+      window.clearInterval(timer);
+      button.disabled = false;
+      button.textContent = '获取验证码';
+      return;
+    }
+    button.textContent = `重新获取（${left}s）`;
+  }, 1000);
+  button.dataset.timerId = String(timer);
+}
+
+async function sendOtpCode(channel, button) {
+  if (!cloud) return;
+  const input = document.getElementById(`otp-${channel}`);
+  const codeInput = document.getElementById(`otp-code-${channel}`);
+  const statusEl = document.getElementById(`otp-${channel}-status`);
+  setFieldError(channel, '');
+  clearLoginError();
+  if (statusEl) {
+    statusEl.textContent = '';
+    statusEl.hidden = true;
+  }
+
+  const { value, error: invalid } = validateRecipient(channel, input?.value);
+  if (invalid) {
+    setFieldError(channel, invalid);
+    input?.focus();
+    return;
+  }
+  if (Date.now() < (authUi.cooldownUntil[channel] || 0)) return;
+
+  setButtonBusy(button, true, '发送中…');
+  try {
+    const payload = channel === 'phone' ? { phone: value } : { email: value };
+    const { data, error } = await cloud.auth.sendOtp(payload);
+    if (error) throw error;
+    if (!data || !data.verificationId) throw new Error('验证码发送失败，请稍后重试。');
+
+    authUi.pending[channel] = {
+      channel,
+      recipient: value,
+      verificationId: data.verificationId,
+      isExistingUser: Boolean(data.isExistingUser),
+    };
+    authUi.cooldownUntil[channel] = Date.now() + OTP_COOLDOWN_MS;
+    setButtonBusy(button, false);
+    applyOtpCooldown(channel);
+
+    if (statusEl) {
+      statusEl.textContent =
+        channel === 'phone' ? '验证码已发送，请查看短信。' : '验证码已发送，请查收邮件。';
+      statusEl.hidden = false;
+    }
+    codeInput?.focus();
+  } catch (error) {
+    console.error(`[blog] ${channel} otp send failed`, error);
+    setButtonBusy(button, false);
+    const message =
+      friendlyAuthError(error, channel) ||
+      String(error?.message || '').trim() ||
+      '验证码发送失败，请稍后重试。';
+    showLoginError(message);
+  }
+}
+
+async function submitOtp(channel, submitButton) {
+  if (!cloud) return;
+  const input = document.getElementById(`otp-${channel}`);
+  const codeInput = document.getElementById(`otp-code-${channel}`);
+  setFieldError(channel, '');
+  clearLoginError();
+
+  const recipientRaw = input?.value || '';
+  const code = (codeInput?.value || '').trim();
+  const { value, error: invalid } = validateRecipient(channel, recipientRaw);
+  if (invalid) {
+    setFieldError(channel, invalid);
+    input?.focus();
+    return;
+  }
+  const pending = authUi.pending[channel];
+  if (!pending || pending.recipient !== value) {
+    showLoginError(`请先获取当前${channel === 'phone' ? '手机号' : '邮箱'}的验证码。`);
+    input?.focus();
+    return;
+  }
+  if (!/^\d{4,8}$/.test(code)) {
+    setFieldError(channel, '请输入收到的数字验证码');
+    codeInput?.focus();
+    return;
+  }
+
+  setButtonBusy(submitButton, true, '登录中…');
+  try {
+    const payload =
+      channel === 'phone'
+        ? {
+            phone: pending.recipient,
+            verificationId: pending.verificationId,
+            isExistingUser: pending.isExistingUser,
+            token: code,
+          }
+        : {
+            email: pending.recipient,
+            verificationId: pending.verificationId,
+            isExistingUser: pending.isExistingUser,
+            token: code,
+          };
+    const { data, error } = await cloud.auth.verifyOtp(payload);
+    if (error) throw error;
+    if (!data || !data.user) throw new Error('登录失败，请稍后重试。');
+
+    authUi.pending[channel] = null;
+    authUi.cooldownUntil[channel] = 0;
+    await completeLogin(data);
+  } catch (error) {
+    console.error('[blog] otp verify failed', error);
+    setButtonBusy(submitButton, false);
+    const raw = String(error?.message || '').trim();
+    showLoginError(raw || '登录失败，请检查验证码后重试。');
+  }
+}
+
+async function completeLogin(session) {
+  state.session = session || null;
+  state.user = session?.user || null;
+  state.authNotice = null;
+  await refreshRoles();
+  updateHeader();
+  const target = takeLoginReturn();
+  go(target);
+  toast('登录成功，欢迎回来。', 'success');
 }
 
 async function handleLogout() {
@@ -1370,6 +1586,79 @@ async function viewAbout(seq) {
     </section>`;
 }
 
+function switchLoginTab(tab, focus = false) {
+  if (!['phone', 'email', 'wechat'].includes(tab)) tab = 'phone';
+  authUi.tab = tab;
+  document.querySelectorAll('[data-login-tab]').forEach((button) => {
+    const active = button.dataset.loginTab === tab;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+  document.querySelectorAll('[data-login-panel]').forEach((panel) => {
+    panel.hidden = panel.dataset.loginPanel !== tab;
+  });
+  if (focus) {
+    const target = document.querySelector(
+      `[data-login-panel="${tab}"] input, [data-login-panel="${tab}"] button`
+    );
+    target?.focus();
+  }
+}
+
+function otpFormHtml(channel) {
+  const isPhone = channel === 'phone';
+  const label = isPhone ? '手机号' : '邮箱';
+  const inputType = isPhone ? 'tel' : 'email';
+  const placeholder = isPhone ? '请输入 11 位手机号' : '请输入邮箱地址';
+  const attrs = isPhone ? ' inputmode="numeric" maxlength="11"' : '';
+  return `<form class="otp-form" id="otp-form-${channel}" novalidate>
+    <label class="field-label" for="otp-${channel}">${label}</label>
+    <input class="input" id="otp-${channel}" name="${channel}" type="${inputType}"${attrs} autocomplete="${isPhone ? 'tel' : 'email'}" placeholder="${placeholder}">
+    <div class="otp-code-row">
+      <label class="sr-only" for="otp-code-${channel}">验证码</label>
+      <input class="input" id="otp-code-${channel}" name="code" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="验证码">
+      <button class="btn otp-send-btn" type="button" data-send-otp="${channel}">获取验证码</button>
+    </div>
+    <p class="field-error" id="otp-${channel}-field-error" role="alert" hidden></p>
+    <p class="otp-status" id="otp-${channel}-status" role="status" hidden></p>
+    <button class="btn btn-primary btn-block" type="submit">登录 / 注册</button>
+  </form>`;
+}
+
+function bindLoginEvents() {
+  document.getElementById('wb-login-btn')?.addEventListener('click', (event) => {
+    startOAuth('workbuddy', event.currentTarget);
+  });
+  document.getElementById('wechat-login-btn')?.addEventListener('click', (event) => {
+    startOAuth('wechat', event.currentTarget);
+  });
+  document.querySelectorAll('[data-login-tab]').forEach((button) => {
+    button.addEventListener('click', () => {
+      clearLoginError();
+      switchLoginTab(button.dataset.loginTab, true);
+    });
+  });
+
+  ['phone', 'email'].forEach((channel) => {
+    const form = document.getElementById(`otp-form-${channel}`);
+    const input = document.getElementById(`otp-${channel}`);
+    const sendBtn = form?.querySelector(`[data-send-otp="${channel}"]`);
+    sendBtn?.addEventListener('click', () => sendOtpCode(channel, sendBtn));
+    input?.addEventListener('input', () => {
+      setFieldError(channel, '');
+      if (channel === 'phone') {
+        const digits = input.value.replace(/\D/g, '').slice(0, 11);
+        if (input.value !== digits) input.value = digits;
+      }
+    });
+    form?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submitOtp(channel, form.querySelector('button[type="submit"]'));
+    });
+    applyOtpCooldown(channel);
+  });
+}
+
 function viewLogin() {
   document.title = `登录 · ${SITE.title}`;
 
@@ -1391,20 +1680,44 @@ function viewLogin() {
   }
 
   const isLocal = ['localhost', '127.0.0.1', '::1', ''].includes(location.hostname);
+  const activeTab = ['phone', 'email', 'wechat'].includes(authUi.tab) ? authUi.tab : 'phone';
   app().innerHTML = `<section class="container narrow section login-page">
     <div class="login-card">
       <div class="brand-mark login-mark" aria-hidden="true">Y</div>
       <h1 class="login-title">登录 ${escapeHtml(SITE.title)} 博客</h1>
-      <p class="login-desc">使用 WorkBuddy 账号登录，即可发表评论；站长登录后还能在线发布和管理文章。</p>
-      <p class="form-error" id="login-error" role="alert" ${state.authNotice ? '' : 'hidden'}>${escapeHtml(state.authNotice || '')}</p>
+      <p class="login-desc">登录后即可发表评论；站长登录后还能在线发布和管理文章。</p>
+
       <button class="btn btn-primary btn-block" id="wb-login-btn" type="button">使用 WorkBuddy 登录</button>
-      <p class="login-tip">登录会跳转到 WorkBuddy 授权页，授权完成后自动返回本站。</p>
-      ${isLocal ? '<p class="login-tip login-tip-warn">当前是本地预览环境，WorkBuddy 账号登录需要在已发布的线上域名中完成。</p>' : ''}
+      <p class="login-tip">跳转到 WorkBuddy 授权页，授权后自动返回本站。</p>
+
+      <div class="login-divider"><span>或使用其他方式</span></div>
+
+      <div class="login-tabs" role="tablist" aria-label="其他登录方式">
+        <button type="button" class="login-tab" role="tab" data-login-tab="phone" aria-selected="false">手机号</button>
+        <button type="button" class="login-tab" role="tab" data-login-tab="email" aria-selected="false">邮箱</button>
+        <button type="button" class="login-tab" role="tab" data-login-tab="wechat" aria-selected="false">微信</button>
+      </div>
+
+      <div class="login-panel" data-login-panel="phone" hidden>
+        ${otpFormHtml('phone')}
+      </div>
+      <div class="login-panel" data-login-panel="email" hidden>
+        ${otpFormHtml('email')}
+      </div>
+      <div class="login-panel" data-login-panel="wechat" hidden>
+        <p class="wechat-tip">在微信客户端内可一键授权，在电脑上可使用微信扫码登录。</p>
+        <button class="btn btn-block wechat-btn" id="wechat-login-btn" type="button">微信登录</button>
+      </div>
+
+      <p class="form-error" id="login-error" role="alert" ${state.authNotice ? '' : 'hidden'}>${escapeHtml(state.authNotice || '')}</p>
+      <p class="login-tip">验证码登录无需设置密码，首次验证会自动创建账号。</p>
+      ${isLocal ? '<p class="login-tip login-tip-warn">当前是本地预览环境，第三方登录与验证码登录需要在已发布的线上域名中完成。</p>' : ''}
       <a class="login-back" href="#/">← 返回首页</a>
     </div>
   </section>`;
 
-  document.getElementById('wb-login-btn')?.addEventListener('click', startLogin);
+  bindLoginEvents();
+  switchLoginTab(activeTab, false);
 }
 
 function renderNotFound(message) {

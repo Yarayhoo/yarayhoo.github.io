@@ -7,3 +7,6 @@ Thumbs.db
 # 本地项目数据（不随仓库发布）
 .workbuddy/
 .wbapp_*.genie
+
+# 官方云 SDK 浏览器构建：本地部署时生成，不提交到仓库（避免触发密钥扫描）
+assets/vendor/workbuddy-cloud.global.js

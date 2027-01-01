@@ -1,0 +1,163 @@
+/* 静态镜像（docs/）补充样式，复用主站 assets/css/style.css */
+.mirror-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  margin-top: 10px;
+  padding: 12px 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-soft);
+  color: var(--text-soft);
+  font-size: 0.88rem;
+}
+
+.mirror-banner strong {
+  color: var(--text);
+}
+
+.mirror-banner .btn {
+  flex: none;
+}
+
+.mirror-mobile-login {
+  display: none;
+}
+
+.mirror-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px 24px;
+  max-width: 760px;
+  margin-top: 48px;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background:
+    radial-gradient(420px 140px at 100% 0%, var(--accent-soft), transparent 70%),
+    var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.mirror-cta h2 {
+  margin: 0 0 4px;
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  font-weight: 700;
+}
+
+.mirror-cta p {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 0.92rem;
+}
+
+.mirror-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mirror-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.mirror-list li:last-child {
+  border-bottom: 0;
+}
+
+.mirror-list time {
+  flex: none;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.mirror-list a {
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.mirror-list a:hover {
+  color: var(--accent);
+}
+
+.year-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 30px 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-serif);
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+
+.year-title span {
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  font-weight: 400;
+}
+
+.tag-section {
+  margin-top: 30px;
+}
+
+.tag-section h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.tag-section h2 span {
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 400;
+}
+
+.mirror-pager {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 760px;
+  margin-top: 40px;
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+
+.mirror-pager a {
+  color: var(--text-soft);
+  font-size: 0.9rem;
+  text-decoration: none;
+}
+
+.mirror-pager a:hover {
+  color: var(--accent);
+}
+
+@media (max-width: 820px) {
+  .mirror-mobile-login {
+    display: block;
+    color: var(--accent) !important;
+    font-weight: 600;
+  }
+}
