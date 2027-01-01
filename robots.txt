@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://yarayhoo.github.io/sitemap.xml

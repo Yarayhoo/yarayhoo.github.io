@@ -80,6 +80,16 @@ function stripInline(text = '') {
 /* 行内渲染                                                            */
 /* ------------------------------------------------------------------ */
 
+/** 只允许安全协议；阻断 javascript: / data: 等注入向量 */
+function safeUrl(url) {
+  const value = String(url || '').trim();
+  if (!value) return '#';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {
+    return /^(https?:|mailto:|tel:)/i.test(value) ? value : '#';
+  }
+  return value;
+}
+
 function renderInline(text) {
   const stash = [];
   const put = (html) => `\u0001${stash.push(html) - 1}\u0001`;
@@ -90,14 +100,14 @@ function renderInline(text) {
 
   // 图片
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) =>
-    put(`<img src="${src}" alt="${alt}" loading="lazy" decoding="async">`)
+    put(`<img src="${safeUrl(src)}" alt="${alt}" loading="lazy" decoding="async">`)
   );
 
   // 链接
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
     const external = /^https?:\/\//i.test(href);
     const attrs = external ? ' target="_blank" rel="noopener noreferrer"' : '';
-    return put(`<a href="${href}"${attrs}>${label}</a>`);
+    return put(`<a href="${safeUrl(href)}"${attrs}>${label}</a>`);
   });
 
   // 强调

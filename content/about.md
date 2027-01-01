@@ -14,13 +14,18 @@ title: 关于我
 - 读书、看电影之后残留的感想；
 - 一些关于生活的小观察。
 
-文章都会同步更新到 [RSS](/feed.xml)，欢迎订阅。你也可以在 [归档](/archives/) 里按时间翻看，或者到 [标签](/tags/) 页找感兴趣的话题。
+博客现在支持**在线登录、发布文章和评论**：你可以在 [首页](#/) 直接阅读、搜索和按标签浏览；使用 WorkBuddy 账号登录后，就能在文章下方发表评论。站长登录后还可以在线写文章、编辑内容和保存草稿。
 
 ## 关于本站
 
-本站使用 Markdown 写作，由仓库内的 Node 脚本生成静态页面，托管在 GitHub Pages 上。完整源码在 [GitHub](https://github.com/Yarayhoo/yarayhoo.github.io)。
+本站是一个轻量的动态博客：
 
-如果你发现文章有错误，或者想聊聊某个话题，欢迎在 GitHub 上提 Issue，或者直接给我发邮件。
+- 前端是原生 JavaScript 单页应用，没有构建步骤；
+- 数据存放在云数据库中，通过行级安全策略（RLS）控制读写权限；
+- 使用 WorkBuddy 账号登录，无需额外注册密码；
+- 支持深浅色主题与移动端阅读。
+
+完整源码在 [GitHub](https://github.com/Yarayhoo/yarayhoo.github.io)。
 
 ## 另一面
 

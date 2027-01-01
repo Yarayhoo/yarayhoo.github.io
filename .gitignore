@@ -3,3 +3,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.log
+
+# 本地项目数据（不随仓库发布）
+.workbuddy/
+.wbapp_*.genie
