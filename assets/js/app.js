@@ -12,6 +12,10 @@ import {
   toast,
   setButtonBusy,
   confirmDialog,
+  safeImageUrl,
+  isDataImageUrl,
+  normalizeHex,
+  normalizeBackground,
 } from './utils.js';
 
 const ICONS = {
@@ -29,7 +33,10 @@ const app = () => document.getElementById('app');
 
 const state = {
   session: null,
+  authUser: null,
   user: null,
+  profile: null,
+  profiles: new Map(),
   isAdmin: false,
   admin: null,
   rolesLoaded: false,
@@ -37,6 +44,7 @@ const state = {
   posts: [],
   postsLoaded: false,
   comments: [],
+  siteBackground: { type: 'default' },
   ui: { search: '', tag: '', limit: PAGE_SIZE },
   authNotice: null,
   pendingLoginToast: false,
@@ -47,6 +55,8 @@ let currentRoute = { name: 'home' };
 let currentPost = null;
 let currentComments = [];
 let currentCommentsError = null;
+/** 站长设置页预览中的背景草稿（仅在设置页存在） */
+let bgPreviewDraft = null;
 
 /** 多种登录方式的临时状态（发码结果与倒计时） */
 const authUi = {
@@ -125,7 +135,7 @@ function updateHeader() {
 }
 
 function setActiveNav(name) {
-  const map = { home: 'home', post: 'home', about: 'about', me: 'me' };
+  const map = { home: 'home', post: 'home', about: 'about', me: 'me', settings: 'me' };
   const active = map[name] || '';
   document.querySelectorAll('[data-nav]').forEach((link) => {
     const isActive = link.dataset.nav === active;
@@ -159,6 +169,7 @@ function setupStaticEvents() {
     } catch (e) {
       /* 忽略 */
     }
+    applyCurrentBackground();
   });
 
   const onScroll = () => {
@@ -220,6 +231,134 @@ function setupStaticEvents() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 用户资料                                                            */
+/* ------------------------------------------------------------------ */
+
+/** 按 owner_id 解析展示用的昵称与头像（优先用户自定义资料） */
+function displayUser(ownerId, fallbackName = '', fallbackAvatar = '') {
+  const profile = ownerId ? state.profiles.get(ownerId) : null;
+  const name = String(profile?.display_name || fallbackName || '').trim() || '匿名用户';
+  return {
+    name,
+    avatarUrl: safeImageUrl(profile?.avatar_url) || safeImageUrl(fallbackAvatar) || '',
+  };
+}
+
+/** 将当前登录账号与自定义资料合并为 state.user */
+function applyOwnProfile() {
+  if (!state.authUser) {
+    state.user = null;
+    return;
+  }
+  const base = state.authUser;
+  const profile = state.profile || {};
+  state.user = {
+    ...base,
+    name: String(profile.display_name || base.name || '').trim() || '用户',
+    avatarUrl: safeImageUrl(profile.avatar_url) || safeImageUrl(base.avatarUrl) || '',
+    bio: String(profile.bio || '').trim(),
+  };
+}
+
+async function refreshProfiles() {
+  try {
+    const rows = await api.fetchProfiles();
+    state.profiles = new Map(rows.map((row) => [row.owner_id, row]));
+  } catch (error) {
+    console.warn('[blog] profiles load failed', error);
+  }
+  state.profile = state.authUser ? state.profiles.get(state.authUser.id) || null : null;
+  applyOwnProfile();
+}
+
+/* ------------------------------------------------------------------ */
+/* 站点背景                                                            */
+/* ------------------------------------------------------------------ */
+
+function backgroundImageValue(bg) {
+  if (bg.type === 'color') return `linear-gradient(${bg.color}, ${bg.color})`;
+  if (bg.type === 'gradient') {
+    return `linear-gradient(${bg.angle}deg, ${bg.from}, ${bg.to})`;
+  }
+  if (bg.type === 'image') {
+    const url = safeImageUrl(bg.url);
+    if (!url) return '';
+    return `url("${url.replace(/"/g, '%22')}")`;
+  }
+  return '';
+}
+
+function hexLuminance(hex) {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!match) return 1;
+  const value = parseInt(match[1], 16);
+  const linear = (channel) => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  const r = linear((value >> 16) & 255);
+  const g = linear((value >> 8) & 255);
+  const b = linear(value & 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function backgroundScrim(bg) {
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+  if (bg.type === 'image') {
+    if (bg.overlay === 'none') return 'transparent';
+    if (bg.overlay === 'light') return 'rgba(250, 248, 244, 0.76)';
+    if (bg.overlay === 'dark') return 'rgba(15, 16, 20, 0.66)';
+    return dark ? 'rgba(16, 17, 21, 0.66)' : 'rgba(250, 248, 244, 0.64)';
+  }
+  if (bg.type === 'color' || bg.type === 'gradient') {
+    const lum =
+      bg.type === 'color'
+        ? hexLuminance(bg.color)
+        : (hexLuminance(bg.from) + hexLuminance(bg.to)) / 2;
+    if (dark) {
+      const alpha = Math.min(0.9, Math.max(0.1, (lum - 0.09) / Math.max(0.01, lum - 0.005)));
+      return `rgba(16, 17, 21, ${alpha.toFixed(2)})`;
+    }
+    const alpha = Math.min(0.86, Math.max(0.06, (0.82 - lum) / Math.max(0.05, 1 - lum)));
+    return `rgba(250, 248, 244, ${alpha.toFixed(2)})`;
+  }
+  return 'transparent';
+}
+
+/** 将规范化后的背景设置应用到根元素 */
+function applySiteBackground(input) {
+  const bg = normalizeBackground(input);
+  const root = document.documentElement;
+  const image = backgroundImageValue(bg);
+  if (bg.type === 'default' || !image) {
+    root.removeAttribute('data-site-bg');
+    root.style.removeProperty('--site-bg-image');
+    root.style.removeProperty('--site-bg-scrim');
+    root.style.removeProperty('--site-bg-blur');
+    return;
+  }
+  root.setAttribute('data-site-bg', bg.type);
+  root.style.setProperty('--site-bg-image', image);
+  root.style.setProperty('--site-bg-scrim', backgroundScrim(bg));
+  root.style.setProperty('--site-bg-blur', bg.type === 'image' ? `${bg.blur}px` : '0px');
+}
+
+function applyCurrentBackground() {
+  const bg = currentRoute.name === 'settings' && bgPreviewDraft ? bgPreviewDraft : state.siteBackground;
+  applySiteBackground(bg);
+}
+
+async function loadSiteSettings() {
+  try {
+    const row = await api.fetchSiteSettings();
+    state.siteBackground = normalizeBackground(row?.background);
+  } catch (error) {
+    console.warn('[blog] site settings load failed', error);
+    state.siteBackground = { type: 'default' };
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 认证                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -238,7 +377,9 @@ async function loadSession() {
       return;
     }
     state.session = data || null;
-    state.user = data?.user || null;
+    state.authUser = data?.user || null;
+    state.profile = state.authUser ? state.profiles.get(state.authUser.id) || null : null;
+    applyOwnProfile();
   } catch (error) {
     console.error('[blog] getSession threw', error);
   }
@@ -306,7 +447,9 @@ async function bootAuth() {
   await loadSession();
   if (callback?.data && !state.session) {
     state.session = callback.data;
-    state.user = callback.data.user || null;
+    state.authUser = callback.data.user || null;
+    state.profile = state.authUser ? state.profiles.get(state.authUser.id) || null : null;
+    applyOwnProfile();
   }
 }
 
@@ -532,9 +675,9 @@ async function submitOtp(channel, submitButton) {
 
 async function completeLogin(session) {
   state.session = session || null;
-  state.user = session?.user || null;
+  state.authUser = session?.user || null;
   state.authNotice = null;
-  await refreshRoles();
+  await Promise.all([refreshRoles(), refreshProfiles()]);
   updateHeader();
   const target = takeLoginReturn();
   go(target);
@@ -549,11 +692,13 @@ async function handleLogout() {
     console.error('[blog] sign-out error', error);
   }
   state.user = null;
+  state.authUser = null;
+  state.profile = null;
   state.session = null;
   state.isAdmin = false;
   updateHeader();
   toast('已退出登录');
-  if (['me', 'write', 'edit'].includes(routeName)) go('/');
+  if (['me', 'write', 'edit', 'settings'].includes(routeName)) go('/');
   else await renderRoute();
 }
 
@@ -656,6 +801,7 @@ function parseRoute() {
   if (first === 'edit') return { name: 'edit', id: Number(second), query };
   if (first === 'about') return { name: 'about', query };
   if (first === 'me') return { name: 'me', query };
+  if (first === 'settings') return { name: 'settings', query };
   if (first === 'login') return { name: 'login', query };
   return { name: 'notfound', query };
 }
@@ -667,9 +813,11 @@ async function renderRoute() {
   currentPost = null;
   currentComments = [];
   currentCommentsError = null;
+  bgPreviewDraft = null;
 
   setActiveNav(route.name);
   closeMobileNav();
+  applyCurrentBackground();
   const progress = document.getElementById('reading-progress');
   if (progress) progress.hidden = true;
   window.scrollTo(0, 0);
@@ -681,6 +829,7 @@ async function renderRoute() {
     else if (route.name === 'write') await viewEditor(seq, null);
     else if (route.name === 'edit') await viewEditor(seq, route.id);
     else if (route.name === 'me') await viewMe(seq);
+    else if (route.name === 'settings') await viewSettings(seq);
     else if (route.name === 'about') await viewAbout(seq);
     else if (route.name === 'login') viewLogin();
     else renderNotFound('页面走丢了');
@@ -779,12 +928,14 @@ function filteredPosts() {
   return state.posts.filter((post) => {
     if (state.ui.tag && !(post.tags || []).includes(state.ui.tag)) return false;
     if (!terms.length) return true;
+    const author = displayUser(post.owner_id, post.author_name);
     const haystack = [
       post.title,
       post.excerpt,
       post.content,
       (post.tags || []).join(' '),
       post.author_name,
+      author.name,
     ]
       .join(' ')
       .toLowerCase();
@@ -800,12 +951,13 @@ function postCardHtml(post, counts) {
     )
     .join('');
   const commentCount = counts.get(Number(post.id)) || 0;
+  const author = displayUser(post.owner_id, post.author_name);
   const excerpt =
     post.excerpt || `${toPlainText(post.content || '').slice(0, 110)}${(post.content || '').length > 110 ? '…' : ''}`;
   return `<article class="post-card">
     <div class="post-card-meta">
-      ${avatarHtml({ name: post.author_name }, 'xs')}
-      <span>${escapeHtml(post.author_name || '匿名作者')}</span>
+      ${avatarHtml(author, 'xs')}
+      <span>${escapeHtml(author.name)}</span>
       <span class="dot" aria-hidden="true">·</span>
       <time datetime="${escapeHtml(post.created_at)}">${formatDate(post.created_at)}</time>
       <span class="dot" aria-hidden="true">·</span>
@@ -945,11 +1097,12 @@ function commentItemHtml(comment) {
   const isOwner = Boolean(state.user && comment.owner_id === state.user.id);
   const isAdminAuthor = Boolean(state.admin && comment.owner_id === state.admin.owner_id);
   const canDelete = isOwner || state.isAdmin;
+  const author = displayUser(comment.owner_id, comment.author_name || '访客');
   return `<li class="comment-item">
-    ${avatarHtml({ name: comment.author_name || '访客' }, 'md')}
+    ${avatarHtml(author, 'md')}
     <div class="comment-main">
       <div class="comment-meta">
-        <span class="comment-author">${escapeHtml(comment.author_name || '访客')}</span>
+        <span class="comment-author">${escapeHtml(author.name)}</span>
         ${isAdminAuthor ? '<span class="badge badge-admin">站长</span>' : ''}
         ${isOwner ? '<span class="badge badge-soft">我</span>' : ''}
         <time datetime="${escapeHtml(comment.created_at)}" title="${formatDate(comment.created_at)}">${formatRelative(comment.created_at)}</time>
@@ -962,9 +1115,9 @@ function commentItemHtml(comment) {
 
 function commentFormHtml() {
   if (!state.user) {
-    return `<div class="comment-login-prompt">
+    return `    <div class="comment-login-prompt">
       <p>登录后即可发表评论，与作者交流。</p>
-      <a class="btn btn-primary btn-sm" href="#/login">使用 WorkBuddy 登录</a>
+      <a class="btn btn-primary btn-sm" href="#/login">去登录</a>
     </div>`;
   }
   return `<form class="comment-form" id="comment-form" novalidate>
@@ -1103,6 +1256,7 @@ function postPageHtml(post) {
         `<li><a class="tag" href="#/?tag=${encodeURIComponent(tag)}">#${escapeHtml(tag)}</a></li>`
     )
     .join('');
+  const author = displayUser(post.owner_id, post.author_name);
   const adminActions = state.isAdmin
     ? `<div class="post-admin-actions">
         <a class="btn btn-sm" href="#/edit/${post.id}">${ICONS.edit}<span>编辑</span></a>
@@ -1113,8 +1267,8 @@ function postPageHtml(post) {
     <header class="post-header">
       <a class="back-link" href="#/">← 返回文章列表</a>
       <div class="post-meta">
-        ${avatarHtml({ name: post.author_name }, 'xs')}
-        <span>${escapeHtml(post.author_name || '匿名作者')}</span>
+        ${avatarHtml(author, 'xs')}
+        <span>${escapeHtml(author.name)}</span>
         <span class="dot" aria-hidden="true">·</span>
         <time datetime="${escapeHtml(post.created_at)}">${formatDate(post.created_at)}</time>
         <span class="dot" aria-hidden="true">·</span>
@@ -1472,11 +1626,13 @@ function meHtml(comments, drafts, loadError) {
         ${avatarHtml(state.user, 'xl')}
         <div>
           <h2 class="profile-name">${escapeHtml(state.user.name || '用户')} ${roleBadge}</h2>
-          <p class="profile-sub">已通过 WorkBuddy 账号登录${state.isAdmin ? ' · 本站站长' : ' · 可以发表评论'}</p>
+          <p class="profile-sub">已登录${state.isAdmin ? ' · 本站站长' : ' · 可以发表评论'}</p>
+          ${state.user.bio ? `<p class="profile-bio">${escapeHtml(state.user.bio)}</p>` : ''}
         </div>
       </div>
       <div class="profile-actions">
         ${state.isAdmin ? '<a class="btn btn-primary btn-sm" href="#/write">写新文章</a>' : ''}
+        <a class="btn btn-sm" href="#/settings">账户设置</a>
         <button class="btn btn-sm" type="button" id="me-logout">退出登录</button>
       </div>
     </div>
@@ -1556,6 +1712,715 @@ async function viewMe(seq) {
   app().innerHTML = meHtml(comments, drafts, loadError);
   document.getElementById('me-logout')?.addEventListener('click', handleLogout);
   document.getElementById('retry-me')?.addEventListener('click', () => renderRoute());
+}
+
+/* ------------------------------------------------------------------ */
+/* 账户设置与站长设置                                                  */
+/* ------------------------------------------------------------------ */
+
+const BG_PRESETS = [
+  { label: '纸墨', bg: { type: 'default' }, swatch: 'linear-gradient(135deg, #faf8f4, #ece4d6)' },
+  { label: '米杏', bg: { type: 'color', color: '#f4e9d8' }, swatch: '#f4e9d8' },
+  { label: '雾蓝', bg: { type: 'gradient', from: '#eef4fa', to: '#dfe9f3', angle: 135 }, swatch: 'linear-gradient(135deg, #eef4fa, #dfe9f3)' },
+  { label: '晨光', bg: { type: 'gradient', from: '#fff4e6', to: '#fbe3ea', angle: 135 }, swatch: 'linear-gradient(135deg, #fff4e6, #fbe3ea)' },
+  { label: '松间', bg: { type: 'gradient', from: '#eef5ee', to: '#d7e7db', angle: 160 }, swatch: 'linear-gradient(160deg, #eef5ee, #d7e7db)' },
+  { label: '暮色', bg: { type: 'gradient', from: '#e3e4f4', to: '#f3e3ec', angle: 135 }, swatch: 'linear-gradient(135deg, #e3e4f4, #f3e3ec)' },
+];
+
+function backgroundKey(input) {
+  const bg = normalizeBackground(input);
+  if (bg.type === 'color') return `color:${bg.color}`;
+  if (bg.type === 'gradient') return `gradient:${bg.from}:${bg.to}:${bg.angle}`;
+  if (bg.type === 'image') return `image:${bg.url}:${bg.overlay}:${bg.blur}`;
+  return 'default';
+}
+
+function accountLoginLabel() {
+  const provider = String(state.authUser?.provider || '').toLowerCase();
+  const names = { workbuddy: 'WorkBuddy 账号', wechat: '微信账号' };
+  const base = names[provider] || '已登录账号';
+  const extra = state.authUser?.email || state.authUser?.phone || '';
+  return extra ? `${base} · ${extra}` : base;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败，请重试。'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('图片解析失败，请换一张图片。'));
+    img.src = src;
+  });
+}
+
+/** 在浏览器端压缩图片：头像裁剪为正方形，背景图按最长边缩放 */
+async function compressImage(file, { maxSide, square = false, quality = 0.85, maxLength = 300000 }) {
+  if (!file) throw new Error('请选择图片文件。');
+  if (!/^image\//i.test(file.type || '')) throw new Error('请选择图片文件。');
+  if (file.type === 'image/svg+xml') throw new Error('暂不支持 SVG 图片，请使用 JPG、PNG、WebP 或 GIF。');
+  if (file.size > 12 * 1024 * 1024) throw new Error('图片过大，请选择 12MB 以内的图片。');
+
+  const dataUrl = await readFileAsDataUrl(file);
+  const img = await loadImageElement(dataUrl);
+  const sw = img.naturalWidth;
+  const sh = img.naturalHeight;
+  if (!sw || !sh) throw new Error('图片尺寸无效，请换一张图片。');
+
+  let sx = 0;
+  let sy = 0;
+  let srcW = sw;
+  let srcH = sh;
+  let dw;
+  let dh;
+  if (square) {
+    const side = Math.min(sw, sh);
+    sx = Math.floor((sw - side) / 2);
+    sy = Math.floor((sh - side) / 2);
+    srcW = side;
+    srcH = side;
+    const out = Math.min(maxSide, side);
+    dw = out;
+    dh = out;
+  } else {
+    const scale = Math.min(1, maxSide / Math.max(sw, sh));
+    dw = Math.max(1, Math.round(sw * scale));
+    dh = Math.max(1, Math.round(sh * scale));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = dw;
+  canvas.height = dh;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('当前浏览器无法处理图片。');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, dw, dh);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(img, sx, sy, srcW, srcH, 0, 0, dw, dh);
+
+  let output = canvas.toDataURL('image/jpeg', quality);
+  if (output.length > maxLength) output = canvas.toDataURL('image/jpeg', Math.max(0.5, quality - 0.18));
+  if (output.length > maxLength) throw new Error('图片处理后仍然过大，请换一张更小的图片。');
+  return output;
+}
+
+function bgPresetsHtml() {
+  return `<div class="bg-presets" role="group" aria-label="预设背景">${BG_PRESETS.map(
+    (preset, index) =>
+      `<button type="button" class="bg-preset" data-bg-preset="${index}" title="${preset.label}">
+        <span class="bg-swatch" style="background: ${preset.swatch}" aria-hidden="true"></span>
+        <span class="bg-preset-name">${preset.label}</span>
+      </button>`
+  ).join('')}</div>`;
+}
+
+function adminSettingsHtml() {
+  return `<section class="settings-card" id="site-settings-card">
+      <div class="settings-card-head">
+        <h2 class="settings-card-title">站长设置 · 站点背景</h2>
+        <p class="settings-card-desc">自定义整个博客的页面背景，保存后对所有访客生效；深色模式会自动附加适配遮罩。</p>
+      </div>
+      <div class="settings-block">
+        <h3 class="settings-block-title">快速预设</h3>
+        ${bgPresetsHtml()}
+      </div>
+      <div class="settings-block">
+        <h3 class="settings-block-title">背景类型</h3>
+        <div class="editor-tabs bg-type-tabs" role="tablist" aria-label="背景类型">
+          <button type="button" class="editor-tab" data-bg-type="default" role="tab">默认纸墨</button>
+          <button type="button" class="editor-tab" data-bg-type="color" role="tab">纯色</button>
+          <button type="button" class="editor-tab" data-bg-type="gradient" role="tab">渐变</button>
+          <button type="button" class="editor-tab" data-bg-type="image" role="tab">图片</button>
+        </div>
+        <div class="bg-panel" data-bg-panel="default">
+          <p class="field-hint">使用站点原有的纸墨配色与柔和光晕。</p>
+        </div>
+        <div class="bg-panel" data-bg-panel="color">
+          <div class="bg-control-row">
+            <label class="bg-color-label" for="bg-color-input">背景颜色</label>
+            <input class="color-input" id="bg-color-input" type="color" value="#f4e9d8">
+            <input class="input input-sm" id="bg-color-hex" type="text" maxlength="7" placeholder="#f4e9d8" aria-label="背景颜色十六进制值">
+          </div>
+        </div>
+        <div class="bg-panel" data-bg-panel="gradient">
+          <div class="bg-control-row">
+            <label class="bg-color-label" for="bg-grad-from">起始颜色</label>
+            <input class="color-input" id="bg-grad-from" type="color" value="#eef4fa">
+            <label class="bg-color-label" for="bg-grad-to">结束颜色</label>
+            <input class="color-input" id="bg-grad-to" type="color" value="#dfe9f3">
+          </div>
+          <div class="bg-control-row">
+            <label class="bg-color-label" for="bg-grad-angle">渐变角度</label>
+            <input class="range-input" id="bg-grad-angle" type="range" min="0" max="360" step="5" value="135">
+            <span class="range-value" id="bg-grad-angle-label">135°</span>
+          </div>
+        </div>
+        <div class="bg-panel" data-bg-panel="image">
+          <div class="field">
+            <label for="bg-image-url">背景图链接</label>
+            <input id="bg-image-url" class="input" type="url" inputmode="url" placeholder="https://example.com/background.jpg">
+          </div>
+          <div class="bg-control-row">
+            <button class="btn btn-sm" type="button" id="bg-upload-btn">上传背景图</button>
+            <input id="bg-image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+            <span class="field-hint" id="bg-upload-hint">支持 JPG / PNG / WebP，建议宽度 1600px 以内</span>
+          </div>
+          <div class="bg-control-row">
+            <label class="bg-color-label" for="bg-overlay">遮罩效果</label>
+            <select class="input input-sm bg-select" id="bg-overlay">
+              <option value="auto">自动（随主题适配）</option>
+              <option value="light">浅色遮罩</option>
+              <option value="dark">深色遮罩</option>
+              <option value="none">不加遮罩</option>
+            </select>
+          </div>
+          <div class="bg-control-row">
+            <label class="bg-color-label" for="bg-blur">背景模糊</label>
+            <input class="range-input" id="bg-blur" type="range" min="0" max="16" step="1" value="0">
+            <span class="range-value" id="bg-blur-label">关闭</span>
+          </div>
+        </div>
+      </div>
+      <p class="form-error" id="bg-error" role="alert" hidden></p>
+      <div class="settings-actions settings-actions-split">
+        <button class="btn" type="button" id="bg-default-btn">恢复默认</button>
+        <button class="btn btn-primary" type="button" id="bg-save-btn">保存背景</button>
+      </div>
+    </section>
+
+    <section class="settings-card settings-card-danger">
+      <div class="settings-card-head">
+        <h2 class="settings-card-title">危险操作</h2>
+        <p class="settings-card-desc">清空博客中的全部文章与评论。操作立即生效且不可恢复，请谨慎操作。</p>
+      </div>
+      <div class="settings-actions settings-actions-split">
+        <span class="field-hint">删除后所有文章、草稿与相关评论都会被永久移除。</span>
+        <button class="btn btn-danger" type="button" id="clear-posts-btn">清空全部文章</button>
+      </div>
+    </section>`;
+}
+
+function settingsPageHtml(ctx) {
+  const user = state.user;
+  const profile = state.profile || {};
+  const displayName = user?.name || '用户';
+  const bio = profile.bio || '';
+  const previewUser = { name: displayName, avatarUrl: ctx.avatar };
+  const avatarUrlValue = ctx.avatar && !isDataImageUrl(ctx.avatar) ? ctx.avatar : '';
+  const avatarHint = ctx.uploaded
+    ? '当前使用上传的图片'
+    : ctx.avatar
+      ? '当前使用图片链接'
+      : '支持 JPG / PNG / WebP，自动裁剪为正方形';
+
+  return `<section class="container settings-page section">
+    <header class="page-head settings-head">
+      <p class="eyebrow">ACCOUNT</p>
+      <h1 class="page-title">账户设置</h1>
+      <p class="page-desc">修改昵称、头像与个性签名${state.isAdmin ? '，并管理站点外观与内容' : ''}。</p>
+    </header>
+
+    <form class="settings-card" id="profile-form" novalidate>
+      <div class="settings-card-head">
+        <h2 class="settings-card-title">个人资料</h2>
+        <p class="settings-card-desc">昵称和头像会显示在评论、文章与个人主页中。</p>
+      </div>
+      <div class="profile-editor">
+        <div class="avatar-editor">
+          <div class="avatar-preview" id="avatar-preview">${avatarHtml(previewUser, 'xl')}</div>
+          <div class="avatar-actions">
+            <button class="btn btn-sm" type="button" id="avatar-upload-btn">上传图片</button>
+            <button class="btn btn-sm btn-ghost" type="button" id="avatar-clear-btn">恢复默认</button>
+          </div>
+          <input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+          <p class="field-hint" id="avatar-source-hint">${avatarHint}</p>
+        </div>
+        <div class="profile-fields">
+          <div class="field">
+            <label for="profile-name">昵称 <span class="req">*</span></label>
+            <input id="profile-name" class="input" type="text" maxlength="24" autocomplete="nickname" value="${escapeHtml(displayName)}" placeholder="输入显示名称">
+            <span class="field-hint">1–24 个字符</span>
+          </div>
+          <div class="field">
+            <label for="profile-bio">个性签名</label>
+            <textarea id="profile-bio" class="textarea" rows="2" maxlength="120" placeholder="一句话介绍自己（可选）">${escapeHtml(bio)}</textarea>
+            <span class="field-hint"><span id="bio-count">${Array.from(bio).length}</span> / 120</span>
+          </div>
+          <div class="field">
+            <label for="avatar-url">头像链接（可选）</label>
+            <input id="avatar-url" class="input" type="url" inputmode="url" placeholder="https://example.com/avatar.png" value="${escapeHtml(avatarUrlValue)}">
+            <span class="field-hint">粘贴公开的 https 图片链接；上传图片会替换链接头像。</span>
+          </div>
+        </div>
+      </div>
+      <p class="form-error" id="profile-error" role="alert" hidden></p>
+      <div class="settings-actions">
+        <button class="btn btn-primary" type="submit" id="profile-save-btn">保存资料</button>
+      </div>
+    </form>
+
+    <section class="settings-card">
+      <div class="settings-card-head">
+        <h2 class="settings-card-title">账号信息</h2>
+        <p class="settings-card-desc">当前登录账号与本站身份。</p>
+      </div>
+      <dl class="account-info">
+        <div><dt>昵称</dt><dd id="account-name">${escapeHtml(displayName)}</dd></div>
+        <div><dt>登录方式</dt><dd>${escapeHtml(accountLoginLabel())}</dd></div>
+        <div><dt>账号 ID</dt><dd class="mono-id">${escapeHtml(state.authUser?.id || '')}</dd></div>
+        <div><dt>本站身份</dt><dd>${state.isAdmin ? '<span class="badge badge-admin">站长</span>' : '<span class="badge badge-soft">读者</span>'}</dd></div>
+      </dl>
+      <div class="settings-actions">
+        <a class="btn" href="#/me">我的主页</a>
+        <button class="btn" type="button" id="settings-logout-btn">退出登录</button>
+      </div>
+    </section>
+
+    ${
+      state.roleError
+        ? `<div class="notice notice-warn"><span>站点权限信息加载失败：${escapeHtml(state.roleError)}</span><button class="btn btn-sm" type="button" data-retry-roles>重试</button></div>`
+        : ''
+    }
+    ${state.isAdmin ? adminSettingsHtml() : ''}
+  </section>`;
+}
+
+function bindProfileSettings(ctx) {
+  const form = document.getElementById('profile-form');
+  const nameInput = document.getElementById('profile-name');
+  const bioInput = document.getElementById('profile-bio');
+  const bioCount = document.getElementById('bio-count');
+  const urlInput = document.getElementById('avatar-url');
+  const fileInput = document.getElementById('avatar-file');
+  const uploadBtn = document.getElementById('avatar-upload-btn');
+  const clearBtn = document.getElementById('avatar-clear-btn');
+  const preview = document.getElementById('avatar-preview');
+  const hint = document.getElementById('avatar-source-hint');
+  const errorEl = document.getElementById('profile-error');
+  const saveBtn = document.getElementById('profile-save-btn');
+  const accountName = document.getElementById('account-name');
+
+  const renderPreview = () => {
+    if (!preview) return;
+    const previewUser = {
+      name: nameInput?.value.trim() || state.user?.name || '用户',
+      avatarUrl: ctx.avatar,
+    };
+    preview.innerHTML = avatarHtml(previewUser, 'xl');
+  };
+
+  nameInput?.addEventListener('input', () => {
+    renderPreview();
+    showFormError(errorEl, '');
+  });
+
+  bioInput?.addEventListener('input', () => {
+    if (bioCount) bioCount.textContent = String(Array.from(bioInput.value).length);
+  });
+
+  urlInput?.addEventListener('input', () => {
+    const value = urlInput.value.trim();
+    if (!value) {
+      if (!ctx.uploaded) {
+        ctx.avatar = '';
+        renderPreview();
+      }
+      return;
+    }
+    if (safeImageUrl(value)) {
+      ctx.avatar = value;
+      ctx.uploaded = false;
+      if (hint) hint.textContent = '当前使用图片链接';
+      renderPreview();
+      showFormError(errorEl, '');
+    }
+  });
+
+  uploadBtn?.addEventListener('click', () => fileInput?.click());
+
+  fileInput?.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (!file) return;
+    setButtonBusy(uploadBtn, true, '处理中…');
+    try {
+      const dataUrl = await compressImage(file, {
+        maxSide: 256,
+        square: true,
+        quality: 0.86,
+        maxLength: 260000,
+      });
+      ctx.avatar = dataUrl;
+      ctx.uploaded = true;
+      if (urlInput) urlInput.value = '';
+      if (hint) hint.textContent = '已选择上传图片，保存后生效';
+      renderPreview();
+      showFormError(errorEl, '');
+    } catch (error) {
+      showFormError(errorEl, error?.message || '图片处理失败，请重试。');
+    } finally {
+      setButtonBusy(uploadBtn, false);
+    }
+  });
+
+  clearBtn?.addEventListener('click', () => {
+    ctx.avatar = '';
+    ctx.uploaded = false;
+    if (urlInput) urlInput.value = '';
+    if (hint) hint.textContent = '将使用默认文字头像';
+    renderPreview();
+    showFormError(errorEl, '');
+  });
+
+  form?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!state.authUser) return;
+    showFormError(errorEl, '');
+
+    const name = nameInput.value.trim();
+    const bio = bioInput.value.trim();
+    if (!name) {
+      showFormError(errorEl, '请填写昵称。');
+      nameInput.focus();
+      return;
+    }
+    if (Array.from(name).length > 24) {
+      showFormError(errorEl, '昵称不能超过 24 个字符。');
+      nameInput.focus();
+      return;
+    }
+    if (Array.from(bio).length > 120) {
+      showFormError(errorEl, '个性签名不能超过 120 个字符。');
+      bioInput.focus();
+      return;
+    }
+    const avatar = ctx.avatar ? safeImageUrl(ctx.avatar) : '';
+    if (ctx.avatar && !avatar) {
+      showFormError(errorEl, '头像地址无效，请输入以 http(s):// 开头的图片链接，或重新上传图片。');
+      urlInput?.focus();
+      return;
+    }
+
+    const payload = {
+      owner_id: state.authUser.id,
+      display_name: name,
+      avatar_url: avatar || null,
+      bio: bio || null,
+      updated_at: new Date().toISOString(),
+    };
+
+    setButtonBusy(saveBtn, true, '保存中…');
+    try {
+      const saved = await api.saveProfile(payload);
+      state.profile = saved;
+      state.profiles.set(state.authUser.id, saved);
+      applyOwnProfile();
+      updateHeader();
+
+      ctx.avatar = safeImageUrl(saved.avatar_url) || '';
+      ctx.uploaded = isDataImageUrl(ctx.avatar);
+      if (accountName) accountName.textContent = state.user.name || name;
+      if (urlInput) urlInput.value = ctx.uploaded ? '' : ctx.avatar;
+      if (hint) {
+        hint.textContent = ctx.uploaded
+          ? '当前使用上传的图片'
+          : ctx.avatar
+            ? '当前使用图片链接'
+            : '将使用默认文字头像';
+      }
+      renderPreview();
+      setButtonBusy(saveBtn, false);
+      toast('个人资料已保存', 'success');
+    } catch (error) {
+      setButtonBusy(saveBtn, false);
+      showFormError(errorEl, error?.message || '保存失败，请稍后重试。');
+    }
+  });
+
+  renderPreview();
+}
+
+function bindAdminSettings() {
+  let bgDraft = normalizeBackground(state.siteBackground);
+  bgPreviewDraft = bgDraft;
+  applyCurrentBackground();
+
+  const typeButtons = Array.from(document.querySelectorAll('[data-bg-type]'));
+  const panels = Array.from(document.querySelectorAll('[data-bg-panel]'));
+  const presetButtons = Array.from(document.querySelectorAll('[data-bg-preset]'));
+  const colorInput = document.getElementById('bg-color-input');
+  const colorHex = document.getElementById('bg-color-hex');
+  const gradFrom = document.getElementById('bg-grad-from');
+  const gradTo = document.getElementById('bg-grad-to');
+  const gradAngle = document.getElementById('bg-grad-angle');
+  const gradAngleLabel = document.getElementById('bg-grad-angle-label');
+  const imageUrl = document.getElementById('bg-image-url');
+  const imageFile = document.getElementById('bg-image-file');
+  const uploadBtn = document.getElementById('bg-upload-btn');
+  const uploadHint = document.getElementById('bg-upload-hint');
+  const overlay = document.getElementById('bg-overlay');
+  const blur = document.getElementById('bg-blur');
+  const blurLabel = document.getElementById('bg-blur-label');
+  const errorEl = document.getElementById('bg-error');
+  const saveBtn = document.getElementById('bg-save-btn');
+  const defaultBtn = document.getElementById('bg-default-btn');
+  if (!saveBtn) return;
+
+  const sync = (skip = '') => {
+    const bg = bgDraft;
+    typeButtons.forEach((btn) => {
+      const active = btn.dataset.bgType === bg.type;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    panels.forEach((panel) => {
+      panel.hidden = panel.dataset.bgPanel !== bg.type;
+    });
+    presetButtons.forEach((btn) => {
+      const preset = BG_PRESETS[Number(btn.dataset.bgPreset)];
+      btn.classList.toggle('is-active', Boolean(preset) && backgroundKey(preset.bg) === backgroundKey(bg));
+    });
+    if (bg.type === 'color') {
+      if (colorInput) colorInput.value = bg.color;
+      if (skip !== 'color-hex' && colorHex) colorHex.value = bg.color;
+    }
+    if (bg.type === 'gradient') {
+      if (gradFrom) gradFrom.value = bg.from;
+      if (gradTo) gradTo.value = bg.to;
+      if (gradAngle) gradAngle.value = String(bg.angle);
+      if (gradAngleLabel) gradAngleLabel.textContent = `${bg.angle}°`;
+    }
+    if (bg.type === 'image') {
+      if (skip !== 'image-url' && imageUrl) {
+        imageUrl.value = /^https?:\/\//i.test(bg.url) ? bg.url : '';
+      }
+      if (overlay) overlay.value = bg.overlay;
+      if (blur) blur.value = String(bg.blur);
+      if (blurLabel) blurLabel.textContent = bg.blur > 0 ? `${bg.blur}px` : '关闭';
+      if (uploadHint) {
+        uploadHint.textContent = isDataImageUrl(bg.url)
+          ? '已选择上传的图片'
+          : bg.url
+            ? '使用背景图链接'
+            : '支持 JPG / PNG / WebP，建议宽度 1600px 以内';
+      }
+    }
+    if (skip !== 'error') showFormError(errorEl, '');
+  };
+
+  const setDraft = (next, options = {}) => {
+    bgDraft = normalizeBackground(next);
+    bgPreviewDraft = bgDraft;
+    applyCurrentBackground();
+    sync(options.skip || '');
+  };
+
+  const pickType = (type) => {
+    const current = bgDraft;
+    if (type === 'color') {
+      setDraft({ type: 'color', color: current.type === 'color' ? current.color : '#f4e9d8' });
+    } else if (type === 'gradient') {
+      setDraft(
+        current.type === 'gradient'
+          ? current
+          : { type: 'gradient', from: '#eef4fa', to: '#dfe9f3', angle: 135 }
+      );
+    } else if (type === 'image') {
+      setDraft(
+        current.type === 'image' ? current : { type: 'image', url: '', overlay: 'auto', blur: 0 }
+      );
+    } else {
+      setDraft({ type: 'default' });
+    }
+  };
+
+  typeButtons.forEach((btn) => btn.addEventListener('click', () => pickType(btn.dataset.bgType)));
+  presetButtons.forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const preset = BG_PRESETS[Number(btn.dataset.bgPreset)];
+      if (preset) setDraft(preset.bg);
+    })
+  );
+
+  colorInput?.addEventListener('input', () => {
+    setDraft({ type: 'color', color: colorInput.value });
+  });
+
+  colorHex?.addEventListener('input', () => {
+    const hex = normalizeHex(colorHex.value);
+    if (!hex) return;
+    setDraft({ type: 'color', color: hex }, { skip: 'color-hex' });
+    if (colorInput) colorInput.value = hex;
+  });
+  colorHex?.addEventListener('blur', () => {
+    if (bgDraft.type === 'color') colorHex.value = bgDraft.color;
+  });
+
+  gradFrom?.addEventListener('input', () => {
+    setDraft({ ...bgDraft, type: 'gradient', from: gradFrom.value });
+  });
+  gradTo?.addEventListener('input', () => {
+    setDraft({ ...bgDraft, type: 'gradient', to: gradTo.value });
+  });
+  gradAngle?.addEventListener('input', () => {
+    setDraft({ ...bgDraft, type: 'gradient', angle: gradAngle.value });
+  });
+
+  imageUrl?.addEventListener('input', () => {
+    const base =
+      bgDraft.type === 'image' ? bgDraft : { type: 'image', overlay: 'auto', blur: 0 };
+    setDraft({ ...base, type: 'image', url: imageUrl.value.trim() }, { skip: 'image-url' });
+  });
+
+  uploadBtn?.addEventListener('click', () => imageFile?.click());
+  imageFile?.addEventListener('change', async () => {
+    const file = imageFile.files && imageFile.files[0];
+    imageFile.value = '';
+    if (!file) return;
+    setButtonBusy(uploadBtn, true, '处理中…');
+    try {
+      const dataUrl = await compressImage(file, {
+        maxSide: 1600,
+        quality: 0.82,
+        maxLength: 1500000,
+      });
+      const base =
+        bgDraft.type === 'image' ? bgDraft : { type: 'image', overlay: 'auto', blur: 0 };
+      if (imageUrl) imageUrl.value = '';
+      if (uploadHint) uploadHint.textContent = '已选择上传图片，保存后生效';
+      setDraft({ ...base, type: 'image', url: dataUrl }, { skip: 'image-url' });
+    } catch (error) {
+      showFormError(errorEl, error?.message || '图片处理失败，请重试。');
+    } finally {
+      setButtonBusy(uploadBtn, false);
+    }
+  });
+
+  overlay?.addEventListener('change', () => {
+    const base =
+      bgDraft.type === 'image' ? bgDraft : { type: 'image', url: '', overlay: 'auto', blur: 0 };
+    setDraft({ ...base, type: 'image', overlay: overlay.value });
+  });
+
+  blur?.addEventListener('input', () => {
+    const base =
+      bgDraft.type === 'image' ? bgDraft : { type: 'image', url: '', overlay: 'auto', blur: 0 };
+    setDraft({ ...base, type: 'image', blur: blur.value });
+  });
+
+  defaultBtn?.addEventListener('click', () => {
+    setDraft({ type: 'default' });
+    toast('已恢复默认背景预览，点击「保存背景」后生效');
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    const bg = normalizeBackground(bgDraft);
+    if (bg.type === 'image' && !safeImageUrl(bg.url)) {
+      showFormError(errorEl, '请填写有效的图片地址（https）或上传一张背景图片。');
+      return;
+    }
+    setButtonBusy(saveBtn, true, '保存中…');
+    try {
+      const savedRow = await api.saveSiteSettings({
+        background: bg,
+        updated_by: state.user.id,
+      });
+      state.siteBackground = normalizeBackground(savedRow.background);
+      setDraft(state.siteBackground, { skip: 'image-url' });
+      if (imageUrl) {
+        imageUrl.value = /^https?:\/\//i.test(state.siteBackground.url || '')
+          ? state.siteBackground.url
+          : '';
+      }
+      if (uploadHint && state.siteBackground.type === 'image') {
+        if (isDataImageUrl(state.siteBackground.url)) {
+          uploadHint.textContent = '当前使用上传的图片';
+        } else if (state.siteBackground.url) {
+          uploadHint.textContent = '当前使用背景图链接';
+        }
+      }
+      setButtonBusy(saveBtn, false);
+      toast('站点背景已保存', 'success');
+    } catch (error) {
+      setButtonBusy(saveBtn, false);
+      showFormError(errorEl, error?.message || '保存失败，请稍后重试。');
+    }
+  });
+
+  sync();
+}
+
+function bindDangerZone() {
+  const btn = document.getElementById('clear-posts-btn');
+  btn?.addEventListener('click', async () => {
+    const first = await confirmDialog({
+      title: '清空全部文章？',
+      message: '博客中的所有文章、草稿与相关评论都会被永久删除，无法恢复。',
+      confirmText: '继续',
+      danger: true,
+    });
+    if (!first) return;
+    const second = await confirmDialog({
+      title: '再次确认清空',
+      message: '此操作不可撤销。确定要清空全部文章和评论吗？',
+      confirmText: '永久清空',
+      danger: true,
+    });
+    if (!second) return;
+
+    setButtonBusy(btn, true, '清空中…');
+    try {
+      await api.deleteAllPosts();
+      state.posts = [];
+      state.comments = [];
+      state.postsLoaded = false;
+      toast('已清空全部文章与评论', 'success');
+      btn.disabled = true;
+      btn.classList.remove('is-busy');
+      btn.textContent = '已清空';
+    } catch (error) {
+      setButtonBusy(btn, false);
+      toast(error?.message || '清空失败，请稍后重试。', 'error');
+    }
+  });
+}
+
+async function viewSettings(seq) {
+  if (!state.user) {
+    rememberLoginReturn();
+    go('/login');
+    return;
+  }
+
+  if (!state.rolesLoaded && !state.roleError) {
+    await refreshRoles();
+    if (seq !== routeSeq) return;
+  }
+  if (seq !== routeSeq) return;
+
+  state.profile = state.authUser ? state.profiles.get(state.authUser.id) || null : null;
+  applyOwnProfile();
+
+  const initialAvatar =
+    safeImageUrl(state.profile?.avatar_url) || safeImageUrl(state.authUser?.avatarUrl) || '';
+  const ctx = { avatar: initialAvatar, uploaded: isDataImageUrl(initialAvatar) };
+
+  document.title = `账户设置 · ${SITE.title}`;
+  app().innerHTML = settingsPageHtml(ctx);
+  bindProfileSettings(ctx);
+  document.getElementById('settings-logout-btn')?.addEventListener('click', handleLogout);
+  if (state.isAdmin) {
+    bindAdminSettings();
+    bindDangerZone();
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1671,6 +2536,7 @@ function viewLogin() {
         <div class="login-actions">
           <a class="btn btn-primary" href="#/">进入博客</a>
           ${state.isAdmin ? '<a class="btn" href="#/write">写文章</a>' : ''}
+          <a class="btn" href="#/settings">账户设置</a>
           <button class="btn" type="button" id="login-logout">退出登录</button>
         </div>
       </div>
@@ -1773,11 +2639,12 @@ async function boot() {
 
   try {
     await bootAuth();
-    await refreshRoles();
+    await Promise.all([refreshRoles(), refreshProfiles(), loadSiteSettings()]);
   } catch (error) {
     console.error('[blog] boot failed', error);
   }
 
+  applyCurrentBackground();
   updateHeader();
   window.addEventListener('hashchange', renderRoute);
   await renderRoute();

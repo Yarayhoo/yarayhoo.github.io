@@ -2235,6 +2235,303 @@ select {
   gap: 10px;
 }
 
+/* ---------- 站长自定义背景 ---------- */
+html[data-site-bg] {
+  background-color: var(--bg);
+}
+
+html[data-site-bg] body {
+  position: relative;
+  isolation: isolate;
+  background-color: transparent;
+  background-image: none;
+}
+
+html[data-site-bg] body::before,
+html[data-site-bg] body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+
+html[data-site-bg] body::before {
+  background-image: var(--site-bg-image);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: blur(var(--site-bg-blur, 0px));
+  transform: scale(1.04);
+}
+
+html[data-site-bg] body::after {
+  background: var(--site-bg-scrim, transparent);
+}
+
+/* ---------- 账户设置 ---------- */
+.profile-bio {
+  margin: 6px 0 0;
+  color: var(--text-soft);
+  font-size: 0.9rem;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.settings-page {
+  max-width: 920px;
+  padding-top: 10px;
+  padding-bottom: 80px;
+}
+
+.settings-head {
+  padding: 8px 0 22px;
+}
+
+.settings-card {
+  margin-top: 22px;
+  padding: 26px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.settings-card-head {
+  margin-bottom: 20px;
+}
+
+.settings-card-title {
+  margin: 0 0 6px;
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.settings-card-desc {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 0.9rem;
+  line-height: 1.7;
+}
+
+.profile-editor {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.avatar-editor {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.avatar-preview .avatar {
+  width: 92px;
+  height: 92px;
+  font-size: 2.1rem;
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+.avatar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.profile-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+.settings-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.settings-actions-split {
+  justify-content: space-between;
+}
+
+.account-info {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 28px;
+  margin: 0;
+}
+
+.account-info > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.account-info dt {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.account-info dd {
+  min-width: 0;
+  margin: 0;
+  font-size: 0.92rem;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.mono-id {
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.settings-block + .settings-block {
+  margin-top: 22px;
+}
+
+.settings-block-title {
+  margin: 0 0 10px;
+  color: var(--text-soft);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.bg-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.bg-preset {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 6px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-soft);
+  font-size: 0.84rem;
+  cursor: pointer;
+  transition: border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.bg-preset:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.bg-preset.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.bg-swatch {
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.bg-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 14px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-soft);
+}
+
+.bg-control-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.bg-color-label {
+  min-width: 64px;
+  color: var(--text-soft);
+  font-size: 0.86rem;
+}
+
+.color-input {
+  width: 46px;
+  height: 38px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.input-sm {
+  padding: 9px 12px;
+  font-size: 0.9rem;
+}
+
+.bg-control-row .input-sm:not(.bg-select) {
+  width: 120px;
+}
+
+.bg-select {
+  width: auto;
+  min-width: 190px;
+}
+
+.range-input {
+  width: 190px;
+  max-width: 100%;
+  accent-color: var(--accent);
+}
+
+.range-value {
+  min-width: 48px;
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+
+.settings-card-danger {
+  border-color: rgba(185, 28, 28, 0.32);
+}
+
+.settings-card-danger .settings-card-title {
+  color: var(--danger);
+}
+
+[data-theme="dark"] .settings-card-danger {
+  border-color: rgba(248, 113, 113, 0.38);
+}
+
 /* ---------- 响应式 ---------- */
 @media (max-width: 980px) {
   .editor-hint {
@@ -2354,6 +2651,28 @@ select {
   .profile-card {
     padding: 20px;
   }
+
+  .settings-card {
+    padding: 20px;
+  }
+
+  .profile-editor {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+
+  .avatar-editor {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  .avatar-actions {
+    justify-content: flex-start;
+  }
+
+  .account-info {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 560px) {
@@ -2393,6 +2712,15 @@ select {
 
   .editor-actions {
     justify-content: flex-end;
+  }
+
+  .settings-actions-split {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .bg-control-row .input-sm:not(.bg-select) {
+    flex: 1 1 120px;
   }
 }
 

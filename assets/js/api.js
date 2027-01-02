@@ -150,6 +150,56 @@ export async function deleteComment(id) {
   return true;
 }
 
+/* ------------------------------ 用户资料 ------------------------------ */
+
+export async function fetchProfiles() {
+  const { data, error } = await run(cloud.database.from('profiles').select('*'));
+  if (error) throw mapError(error);
+  return data || [];
+}
+
+export async function saveProfile(payload) {
+  const { data, error } = await run(
+    cloud.database.from('profiles').upsert(payload, { onConflict: 'owner_id' }).select()
+  );
+  if (error) throw mapError(error);
+  if (!data || !data.length) throw new ApiError('保存失败：没有权限或资料不完整。');
+  return data[0];
+}
+
+/* ------------------------------ 站点设置 ------------------------------ */
+
+export async function fetchSiteSettings() {
+  const { data, error } = await run(
+    cloud.database.from('site_settings').select('*').eq('id', 1).maybeSingle()
+  );
+  if (error) throw mapError(error);
+  return data || null;
+}
+
+export async function saveSiteSettings(payload) {
+  const { data, error } = await run(
+    cloud.database
+      .from('site_settings')
+      .update({ ...payload, updated_at: new Date().toISOString() })
+      .eq('id', 1)
+      .select()
+  );
+  if (error) throw mapError(error);
+  if (!data || !data.length) throw new ApiError('保存失败：只有站长可以修改站点设置。');
+  return data[0];
+}
+
+/* ------------------------------ 内容管理 ------------------------------ */
+
+export async function deleteAllPosts() {
+  const { data, error } = await run(
+    cloud.database.from('posts').delete().gt('id', 0).select('id')
+  );
+  if (error) throw mapError(error);
+  return data || [];
+}
+
 /* ------------------------------ 站长身份 ------------------------------ */
 
 export async function fetchSiteRoles() {

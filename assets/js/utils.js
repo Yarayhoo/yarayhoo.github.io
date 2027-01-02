@@ -32,7 +32,60 @@ export function readingTime(text = '') {
 
 export function safeImageUrl(url) {
   const value = String(url || '').trim();
-  return /^https?:\/\//i.test(value) ? value : '';
+  if (/^https?:\/\//i.test(value)) return value;
+  if (/^data:image\/(png|jpe?g|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(value)) return value;
+  return '';
+}
+
+export function isDataImageUrl(url) {
+  return /^data:image\//i.test(String(url || ''));
+}
+
+export function normalizeHex(value, fallback = '') {
+  const raw = String(value || '').trim();
+  const full = /^#?([0-9a-fA-F]{6})$/.exec(raw);
+  if (full) return `#${full[1].toLowerCase()}`;
+  const short = /^#?([0-9a-fA-F]{3})$/.exec(raw);
+  if (short) {
+    return `#${short[1]
+      .split('')
+      .map((ch) => ch + ch)
+      .join('')
+      .toLowerCase()}`;
+  }
+  return fallback;
+}
+
+function clampInt(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+/** 规范化站长设置的页面背景，保证只包含受支持的字段与取值范围 */
+export function normalizeBackground(input) {
+  const bg = input && typeof input === 'object' ? input : {};
+  const type = ['default', 'color', 'gradient', 'image'].includes(bg.type) ? bg.type : 'default';
+  if (type === 'color') {
+    return { type, color: normalizeHex(bg.color, '#f4e9d8') };
+  }
+  if (type === 'gradient') {
+    return {
+      type,
+      from: normalizeHex(bg.from, '#eef4fa'),
+      to: normalizeHex(bg.to, '#dfe9f3'),
+      angle: clampInt(bg.angle, 0, 360, 135),
+    };
+  }
+  if (type === 'image') {
+    return {
+      type,
+      url: safeImageUrl(bg.url),
+      overlay: ['auto', 'light', 'dark', 'none'].includes(bg.overlay) ? bg.overlay : 'auto',
+      blur: clampInt(bg.blur, 0, 16, 0),
+    };
+  }
+  return { type: 'default' };
 }
 
 export function initialOf(name = '') {
