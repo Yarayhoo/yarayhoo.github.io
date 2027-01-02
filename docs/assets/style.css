@@ -2371,6 +2371,31 @@ html[data-site-bg] body::after {
   justify-content: space-between;
 }
 
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.settings-form .input[readonly] {
+  background: var(--bg-soft);
+  color: var(--text-soft);
+  cursor: default;
+}
+
+.settings-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.otp-password-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
 .account-info {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2717,6 +2742,10 @@ html[data-site-bg] body::after {
   .settings-actions-split {
     align-items: flex-start;
     flex-direction: column;
+  }
+
+  .settings-fields-grid {
+    grid-template-columns: 1fr;
   }
 
   .bg-control-row .input-sm:not(.bg-select) {

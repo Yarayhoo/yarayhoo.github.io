@@ -48,6 +48,7 @@ const state = {
   ui: { search: '', tag: '', limit: PAGE_SIZE },
   authNotice: null,
   pendingLoginToast: false,
+  pendingSignupUsername: null,
 };
 
 let routeSeq = 0;
@@ -62,7 +63,8 @@ let bgPreviewDraft = null;
 const authUi = {
   tab: 'phone',
   pending: { phone: null, email: null },
-  cooldownUntil: { phone: 0, email: 0 },
+  cooldownUntil: { phone: 0, email: 0, 'pwd-email': 0 },
+  passwordReset: null,
 };
 
 /* ------------------------------------------------------------------ */
@@ -269,6 +271,72 @@ async function refreshProfiles() {
   }
   state.profile = state.authUser ? state.profiles.get(state.authUser.id) || null : null;
   applyOwnProfile();
+}
+
+const RANDOM_NAME_WORDS = [
+  '清风', '明月', '山茶', '晚风', '松间', '星河',
+  '竹影', '朝露', '暮云', '溪客', '听雨', '云舒',
+  '拾光', '南栀', '白鹿', '青衫', '砚雪', '林深',
+  '栖迟', '照野', '闻笛', '折枝', '浮生', '知夏',
+];
+
+function secureRandomInt(max) {
+  if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+    const buffer = new Uint32Array(1);
+    window.crypto.getRandomValues(buffer);
+    return buffer[0] % max;
+  }
+  return Math.floor(Math.random() * max);
+}
+
+/** 初次注册随机生成用户名，例如「山茶_4821」 */
+function generateRandomUsername() {
+  const taken = new Set(
+    [...state.profiles.values()].map((row) => String(row.display_name || '').trim().toLowerCase())
+  );
+  for (let i = 0; i < 10; i += 1) {
+    const word = RANDOM_NAME_WORDS[secureRandomInt(RANDOM_NAME_WORDS.length)];
+    const suffix = String(1000 + secureRandomInt(9000));
+    const name = `${word}_${suffix}`;
+    if (!taken.has(name.toLowerCase())) return name;
+  }
+  return `书友_${String(Date.now()).slice(-6)}`;
+}
+
+/**
+ * 首次注册 / 首次登录时写入用户资料：
+ * - OTP 注册路径由 isNewUser 明确标识；
+ * - 其他登录方式首次登录且尚无资料的非站长账号也视为新用户；
+ * - 已有资料或站长账号（保留其原昵称）不覆盖。
+ */
+async function ensureInitialProfile({ isNewUser = false } = {}) {
+  if (!state.authUser) return { created: false, username: '' };
+  const existing = state.profiles.get(state.authUser.id);
+  if (existing) {
+    state.profile = existing;
+    applyOwnProfile();
+    return { created: false, username: existing.display_name || '' };
+  }
+  const isAdminAccount = Boolean(state.admin && state.admin.owner_id === state.authUser.id);
+  if (!isNewUser && isAdminAccount) return { created: false, username: '' };
+
+  const username = generateRandomUsername();
+  try {
+    const saved = await api.saveProfile({
+      owner_id: state.authUser.id,
+      display_name: username,
+      avatar_url: null,
+      bio: null,
+      updated_at: new Date().toISOString(),
+    });
+    state.profiles.set(state.authUser.id, saved);
+    state.profile = saved;
+    applyOwnProfile();
+    return { created: true, username: saved.display_name || username };
+  } catch (error) {
+    console.warn('[blog] initial profile creation failed', error);
+    return { created: false, username: '' };
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -478,8 +546,32 @@ function friendlyAuthError(error, context) {
     if (context === 'wechat') return '微信登录尚未开启，请站长在云服务管理面板中启用后再试。';
     if (context === 'phone') return '手机号验证码登录尚未开启，请站长在云服务管理面板中启用后再试。';
     if (context === 'email') return '邮箱验证码登录尚未开启，请站长在云服务管理面板中启用后再试。';
+    if (context === 'password') return '密码登录尚未开启，请站长在云服务管理面板中启用后再试。';
   }
   return raw;
+}
+
+function friendlyPasswordError(error, { changing = false } = {}) {
+  const raw = String(error?.message || error || '').trim();
+  if (/invalid login credentials|invalid credentials|incorrect.*password|wrong.*password|invalid_grant|密码错误|账号或密码/i.test(raw)) {
+    return '账号或密码不正确，请检查后重试。';
+  }
+  if (changing && /invalid|incorrect|wrong|not set|no password|has no password|password/i.test(raw)) {
+    return '当前密码不正确，或该账号尚未设置登录密码。';
+  }
+  if (/password.*(not set|missing|empty|invalid)|no password|has no password/i.test(raw)) {
+    return '该账号尚未设置登录密码，请先使用验证码或第三方方式登录，再到账户设置中设置密码。';
+  }
+  return friendlyAuthError(error, 'password') || raw || '操作失败，请稍后重试。';
+}
+
+/** 校验新密码与确认密码，返回错误文案或空字符串 */
+function validateNewPassword(password, confirm) {
+  if (!password) return '请输入密码。';
+  if (password.length < 6) return '密码至少需要 6 位字符。';
+  if (password.length > 64) return '密码不能超过 64 位字符。';
+  if (password !== confirm) return '两次输入的密码不一致。';
+  return '';
 }
 
 function showLoginError(message) {
@@ -642,8 +734,24 @@ async function submitOtp(channel, submitButton) {
     return;
   }
 
+  const passwordInput = document.getElementById(`otp-password-${channel}`);
+  const passwordConfirmInput = document.getElementById(`otp-password-confirm-${channel}`);
+  const passwordErrorEl = document.getElementById(`otp-password-${channel}-error`);
+  showFormError(passwordErrorEl, '');
+  const rawPassword = pending.isExistingUser ? '' : passwordInput?.value || '';
+  const rawConfirm = pending.isExistingUser ? '' : passwordConfirmInput?.value || '';
+  if (!pending.isExistingUser && (rawPassword || rawConfirm)) {
+    const passwordError = validateNewPassword(rawPassword, rawConfirm);
+    if (passwordError) {
+      showFormError(passwordErrorEl, passwordError);
+      (rawPassword ? passwordConfirmInput : passwordInput)?.focus();
+      return;
+    }
+  }
+
   setButtonBusy(submitButton, true, '登录中…');
   try {
+    const passwordPart = rawPassword ? { password: rawPassword } : {};
     const payload =
       channel === 'phone'
         ? {
@@ -651,20 +759,23 @@ async function submitOtp(channel, submitButton) {
             verificationId: pending.verificationId,
             isExistingUser: pending.isExistingUser,
             token: code,
+            ...passwordPart,
           }
         : {
             email: pending.recipient,
             verificationId: pending.verificationId,
             isExistingUser: pending.isExistingUser,
             token: code,
+            ...passwordPart,
           };
     const { data, error } = await cloud.auth.verifyOtp(payload);
     if (error) throw error;
     if (!data || !data.user) throw new Error('登录失败，请稍后重试。');
 
+    const wasNewUser = !pending.isExistingUser;
     authUi.pending[channel] = null;
     authUi.cooldownUntil[channel] = 0;
-    await completeLogin(data);
+    await completeLogin(data, { isNewUser: wasNewUser });
   } catch (error) {
     console.error('[blog] otp verify failed', error);
     setButtonBusy(submitButton, false);
@@ -673,15 +784,22 @@ async function submitOtp(channel, submitButton) {
   }
 }
 
-async function completeLogin(session) {
+async function completeLogin(session, options = {}) {
   state.session = session || null;
   state.authUser = session?.user || null;
   state.authNotice = null;
   await Promise.all([refreshRoles(), refreshProfiles()]);
+  const initResult = await ensureInitialProfile({ isNewUser: Boolean(options.isNewUser) });
   updateHeader();
   const target = takeLoginReturn();
   go(target);
-  toast('登录成功，欢迎回来。', 'success');
+  if (initResult.created) {
+    toast(`注册成功，已为你生成用户名「${initResult.username}」`, 'success');
+  } else if (options.isNewUser) {
+    toast('注册成功，欢迎加入。', 'success');
+  } else {
+    toast('登录成功，欢迎回来。', 'success');
+  }
 }
 
 async function handleLogout() {
@@ -843,7 +961,12 @@ async function renderRoute() {
   if (seq !== routeSeq) return;
   if (state.pendingLoginToast) {
     state.pendingLoginToast = false;
-    toast('登录成功，欢迎回来。', 'success');
+    if (state.pendingSignupUsername) {
+      toast(`注册成功，已为你生成用户名「${state.pendingSignupUsername}」`, 'success');
+      state.pendingSignupUsername = null;
+    } else {
+      toast('登录成功，欢迎回来。', 'success');
+    }
   }
 }
 
@@ -1908,6 +2031,84 @@ function adminSettingsHtml() {
     </section>`;
 }
 
+function passwordSettingsHtml() {
+  const email = state.authUser?.email || '';
+  const phone = state.authUser?.phone || '';
+
+  if (email) {
+    return `<section class="settings-card" id="password-card">
+        <div class="settings-card-head">
+          <h2 class="settings-card-title">登录密码</h2>
+          <p class="settings-card-desc">通过绑定邮箱验证码设置新密码（也可重置忘记的密码）。设置后可使用「邮箱 + 密码」登录。</p>
+        </div>
+        <form class="settings-form" id="email-password-form" novalidate>
+          <div class="field">
+            <label for="pwd-email-readonly">绑定邮箱</label>
+            <input id="pwd-email-readonly" class="input" type="email" value="${escapeHtml(email)}" readonly>
+          </div>
+          <div class="field">
+            <label for="pwd-email-code">邮箱验证码</label>
+            <div class="otp-code-row">
+              <input id="pwd-email-code" class="input" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="请输入数字验证码">
+              <button class="btn otp-send-btn" type="button" data-send-otp="pwd-email">获取验证码</button>
+            </div>
+          </div>
+          <div class="settings-fields-grid">
+            <div class="field">
+              <label for="pwd-email-new">新密码</label>
+              <input id="pwd-email-new" class="input" type="password" maxlength="64" autocomplete="new-password" placeholder="6–64 位字符">
+            </div>
+            <div class="field">
+              <label for="pwd-email-confirm">确认新密码</label>
+              <input id="pwd-email-confirm" class="input" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入新密码">
+            </div>
+          </div>
+          <p class="otp-status" id="pwd-email-status" role="status" hidden></p>
+          <p class="form-error" id="pwd-email-error" role="alert" hidden></p>
+          <div class="settings-actions">
+            <button class="btn btn-primary" type="submit" id="pwd-email-save">设置密码</button>
+          </div>
+        </form>
+      </section>`;
+  }
+
+  if (phone) {
+    return `<section class="settings-card" id="password-card">
+        <div class="settings-card-head">
+          <h2 class="settings-card-title">登录密码</h2>
+          <p class="settings-card-desc">手机号 ${escapeHtml(phone)} 账号目前仅支持在注册时设置密码；已设置密码的用户可在下方修改，未设置时请继续使用验证码登录。</p>
+        </div>
+        <form class="settings-form" id="phone-password-form" novalidate>
+          <div class="field">
+            <label for="pwd-phone-old">当前密码</label>
+            <input id="pwd-phone-old" class="input" type="password" maxlength="64" autocomplete="current-password" placeholder="请输入当前密码">
+          </div>
+          <div class="settings-fields-grid">
+            <div class="field">
+              <label for="pwd-phone-new">新密码</label>
+              <input id="pwd-phone-new" class="input" type="password" maxlength="64" autocomplete="new-password" placeholder="6–64 位字符">
+            </div>
+            <div class="field">
+              <label for="pwd-phone-confirm">确认新密码</label>
+              <input id="pwd-phone-confirm" class="input" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入新密码">
+            </div>
+          </div>
+          <p class="form-error" id="pwd-phone-error" role="alert" hidden></p>
+          <div class="settings-actions">
+            <button class="btn btn-primary" type="submit" id="pwd-phone-save">修改密码</button>
+          </div>
+        </form>
+      </section>`;
+  }
+
+  return `<section class="settings-card" id="password-card">
+      <div class="settings-card-head">
+        <h2 class="settings-card-title">登录密码</h2>
+        <p class="settings-card-desc">当前账号未提供邮箱或手机号，暂时无法设置登录密码；你仍可使用微信或 WorkBuddy 登录。</p>
+      </div>
+    </section>`;
+}
+
 function settingsPageHtml(ctx) {
   const user = state.user;
   const profile = state.profile || {};
@@ -1983,6 +2184,8 @@ function settingsPageHtml(ctx) {
         <button class="btn" type="button" id="settings-logout-btn">退出登录</button>
       </div>
     </section>
+
+    ${passwordSettingsHtml()}
 
     ${
       state.roleError
@@ -2146,6 +2349,169 @@ function bindProfileSettings(ctx) {
   });
 
   renderPreview();
+}
+
+function bindPasswordSettings() {
+  const emailForm = document.getElementById('email-password-form');
+  if (emailForm) {
+    const codeInput = document.getElementById('pwd-email-code');
+    const newInput = document.getElementById('pwd-email-new');
+    const confirmInput = document.getElementById('pwd-email-confirm');
+    const sendBtn = emailForm.querySelector('[data-send-otp="pwd-email"]');
+    const statusEl = document.getElementById('pwd-email-status');
+    const errorEl = document.getElementById('pwd-email-error');
+    const saveBtn = document.getElementById('pwd-email-save');
+    let challenge = null;
+
+    applyOtpCooldown('pwd-email');
+
+    sendBtn?.addEventListener('click', async () => {
+      if (!cloud) return;
+      const email = state.authUser?.email;
+      showFormError(errorEl, '');
+      if (statusEl) {
+        statusEl.textContent = '';
+        statusEl.hidden = true;
+      }
+      if (!email) {
+        showFormError(errorEl, '当前账号未提供邮箱，无法通过邮箱验证码设置密码。');
+        return;
+      }
+      if (Date.now() < (authUi.cooldownUntil['pwd-email'] || 0)) return;
+      setButtonBusy(sendBtn, true, '发送中…');
+      try {
+        const { data, error } = await cloud.auth.resetPasswordForEmail(email);
+        if (error) throw error;
+        if (!data || typeof data.updateUser !== 'function') {
+          throw new Error('验证码发送失败，请稍后重试。');
+        }
+        challenge = data;
+        authUi.cooldownUntil['pwd-email'] = Date.now() + OTP_COOLDOWN_MS;
+        setButtonBusy(sendBtn, false);
+        applyOtpCooldown('pwd-email');
+        if (statusEl) {
+          statusEl.textContent = '验证码已发送，请查收邮件。';
+          statusEl.hidden = false;
+        }
+        codeInput?.focus();
+      } catch (error) {
+        console.error('[blog] reset password email failed', error);
+        setButtonBusy(sendBtn, false);
+        showFormError(errorEl, friendlyPasswordError(error));
+      }
+    });
+
+    emailForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!cloud) return;
+      showFormError(errorEl, '');
+      const code = codeInput.value.trim();
+      const password = newInput.value;
+      const confirm = confirmInput.value;
+      if (!challenge) {
+        showFormError(errorEl, '请先获取邮箱验证码。');
+        sendBtn?.focus();
+        return;
+      }
+      if (!/^\d{4,8}$/.test(code)) {
+        showFormError(errorEl, '请输入收到的数字验证码。');
+        codeInput.focus();
+        return;
+      }
+      const passwordError = validateNewPassword(password, confirm);
+      if (passwordError) {
+        showFormError(errorEl, passwordError);
+        (password ? confirmInput : newInput).focus();
+        return;
+      }
+      setButtonBusy(saveBtn, true, '设置中…');
+      try {
+        const { data, error } = await challenge.updateUser({ nonce: code, password });
+        if (error) throw error;
+        challenge = null;
+        if (data) {
+          state.session = data;
+          if (data.user) {
+            state.authUser = data.user;
+            applyOwnProfile();
+            updateHeader();
+          }
+        }
+        codeInput.value = '';
+        newInput.value = '';
+        confirmInput.value = '';
+        if (statusEl) {
+          statusEl.textContent = '密码已设置，下次可使用邮箱 + 密码登录。';
+          statusEl.hidden = false;
+        }
+        setButtonBusy(saveBtn, false);
+        toast('登录密码已设置', 'success');
+      } catch (error) {
+        console.error('[blog] set password failed', error);
+        setButtonBusy(saveBtn, false);
+        showFormError(errorEl, friendlyPasswordError(error));
+      }
+    });
+  }
+
+  const phoneForm = document.getElementById('phone-password-form');
+  if (phoneForm) {
+    const oldInput = document.getElementById('pwd-phone-old');
+    const newInput = document.getElementById('pwd-phone-new');
+    const confirmInput = document.getElementById('pwd-phone-confirm');
+    const errorEl = document.getElementById('pwd-phone-error');
+    const saveBtn = document.getElementById('pwd-phone-save');
+
+    phoneForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!cloud) return;
+      showFormError(errorEl, '');
+      const oldPassword = oldInput.value;
+      const newPassword = newInput.value;
+      const confirm = confirmInput.value;
+      if (!oldPassword) {
+        showFormError(errorEl, '请输入当前密码。');
+        oldInput.focus();
+        return;
+      }
+      const passwordError = validateNewPassword(newPassword, confirm);
+      if (passwordError) {
+        showFormError(errorEl, passwordError);
+        (newPassword ? confirmInput : newInput).focus();
+        return;
+      }
+      if (oldPassword === newPassword) {
+        showFormError(errorEl, '新密码不能与当前密码相同。');
+        newInput.focus();
+        return;
+      }
+      setButtonBusy(saveBtn, true, '保存中…');
+      try {
+        const { data, error } = await cloud.auth.resetPasswordForOld({
+          oldPassword,
+          newPassword,
+        });
+        if (error) throw error;
+        if (data) {
+          state.session = data;
+          if (data.user) {
+            state.authUser = data.user;
+            applyOwnProfile();
+            updateHeader();
+          }
+        }
+        oldInput.value = '';
+        newInput.value = '';
+        confirmInput.value = '';
+        setButtonBusy(saveBtn, false);
+        toast('登录密码已修改', 'success');
+      } catch (error) {
+        console.error('[blog] change password failed', error);
+        setButtonBusy(saveBtn, false);
+        showFormError(errorEl, friendlyPasswordError(error, { changing: true }));
+      }
+    });
+  }
 }
 
 function bindAdminSettings() {
@@ -2416,6 +2782,7 @@ async function viewSettings(seq) {
   document.title = `账户设置 · ${SITE.title}`;
   app().innerHTML = settingsPageHtml(ctx);
   bindProfileSettings(ctx);
+  bindPasswordSettings();
   document.getElementById('settings-logout-btn')?.addEventListener('click', handleLogout);
   if (state.isAdmin) {
     bindAdminSettings();
@@ -2451,8 +2818,59 @@ async function viewAbout(seq) {
     </section>`;
 }
 
+async function submitPasswordLogin(button) {
+  if (!cloud) return;
+  clearLoginError();
+  const accountInput = document.getElementById('login-account');
+  const passwordInput = document.getElementById('login-password');
+  const account = accountInput?.value.trim() || '';
+  const password = passwordInput?.value || '';
+
+  if (!account) {
+    showLoginError('请输入手机号或邮箱。');
+    accountInput?.focus();
+    return;
+  }
+
+  let credentials;
+  if (account.includes('@')) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(account)) {
+      showLoginError('请输入正确的邮箱地址。');
+      accountInput.focus();
+      return;
+    }
+    credentials = { email: account, password };
+  } else {
+    const digits = account.replace(/[\s-]/g, '');
+    if (!/^1\d{10}$/.test(digits)) {
+      showLoginError('请输入正确的 11 位手机号或邮箱地址。');
+      accountInput.focus();
+      return;
+    }
+    credentials = { phone: digits, password };
+  }
+
+  if (!password) {
+    showLoginError('请输入登录密码。');
+    passwordInput?.focus();
+    return;
+  }
+
+  setButtonBusy(button, true, '登录中…');
+  try {
+    const { data, error } = await cloud.auth.signInWithPassword(credentials);
+    if (error) throw error;
+    if (!data || !data.user) throw new Error('登录失败，请稍后重试。');
+    await completeLogin(data, { isNewUser: false });
+  } catch (error) {
+    console.error('[blog] password sign-in failed', error);
+    setButtonBusy(button, false);
+    showLoginError(friendlyPasswordError(error));
+  }
+}
+
 function switchLoginTab(tab, focus = false) {
-  if (!['phone', 'email', 'wechat'].includes(tab)) tab = 'phone';
+  if (!['phone', 'email', 'password', 'wechat'].includes(tab)) tab = 'phone';
   authUi.tab = tab;
   document.querySelectorAll('[data-login-tab]').forEach((button) => {
     const active = button.dataset.loginTab === tab;
@@ -2468,6 +2886,17 @@ function switchLoginTab(tab, focus = false) {
     );
     target?.focus();
   }
+}
+
+function passwordLoginFormHtml() {
+  return `<form class="otp-form" id="password-login-form" novalidate>
+    <label class="field-label" for="login-account">手机号或邮箱</label>
+    <input class="input" id="login-account" name="account" type="text" autocomplete="username" placeholder="手机号 / 邮箱">
+    <label class="field-label" for="login-password">登录密码</label>
+    <input class="input" id="login-password" name="password" type="password" maxlength="64" autocomplete="current-password" placeholder="请输入登录密码">
+    <button class="btn btn-primary btn-block" type="submit">密码登录</button>
+    <p class="otp-status">首次注册可在验证码表单中设置密码；已登录用户可在「账户设置」中设置或修改密码。</p>
+  </form>`;
 }
 
 function otpFormHtml(channel) {
@@ -2486,6 +2915,13 @@ function otpFormHtml(channel) {
     </div>
     <p class="field-error" id="otp-${channel}-field-error" role="alert" hidden></p>
     <p class="otp-status" id="otp-${channel}-status" role="status" hidden></p>
+    <div class="otp-password-block">
+      <label class="field-label" for="otp-password-${channel}">登录密码（可选）</label>
+      <input class="input" id="otp-password-${channel}" name="password" type="password" maxlength="64" autocomplete="new-password" placeholder="首次注册可设置密码，至少 6 位">
+      <input class="input" id="otp-password-confirm-${channel}" name="password_confirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码" aria-label="确认登录密码">
+      <p class="field-hint">已有账号无需填写；首次注册时填写后可用${label} + 密码登录。</p>
+      <p class="field-error" id="otp-password-${channel}-error" role="alert" hidden></p>
+    </div>
     <button class="btn btn-primary btn-block" type="submit">登录 / 注册</button>
   </form>`;
 }
@@ -2496,6 +2932,13 @@ function bindLoginEvents() {
   });
   document.getElementById('wechat-login-btn')?.addEventListener('click', (event) => {
     startOAuth('wechat', event.currentTarget);
+  });
+  document.getElementById('password-login-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submitPasswordLogin(event.currentTarget.querySelector('button[type="submit"]'));
+  });
+  ['login-account', 'login-password'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', () => clearLoginError());
   });
   document.querySelectorAll('[data-login-tab]').forEach((button) => {
     button.addEventListener('click', () => {
@@ -2508,6 +2951,7 @@ function bindLoginEvents() {
     const form = document.getElementById(`otp-form-${channel}`);
     const input = document.getElementById(`otp-${channel}`);
     const sendBtn = form?.querySelector(`[data-send-otp="${channel}"]`);
+    const passwordErrorEl = document.getElementById(`otp-password-${channel}-error`);
     sendBtn?.addEventListener('click', () => sendOtpCode(channel, sendBtn));
     input?.addEventListener('input', () => {
       setFieldError(channel, '');
@@ -2515,6 +2959,9 @@ function bindLoginEvents() {
         const digits = input.value.replace(/\D/g, '').slice(0, 11);
         if (input.value !== digits) input.value = digits;
       }
+    });
+    [`otp-password-${channel}`, `otp-password-confirm-${channel}`].forEach((id) => {
+      document.getElementById(id)?.addEventListener('input', () => showFormError(passwordErrorEl, ''));
     });
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
@@ -2546,7 +2993,7 @@ function viewLogin() {
   }
 
   const isLocal = ['localhost', '127.0.0.1', '::1', ''].includes(location.hostname);
-  const activeTab = ['phone', 'email', 'wechat'].includes(authUi.tab) ? authUi.tab : 'phone';
+  const activeTab = ['phone', 'email', 'password', 'wechat'].includes(authUi.tab) ? authUi.tab : 'phone';
   app().innerHTML = `<section class="container narrow section login-page">
     <div class="login-card">
       <div class="brand-mark login-mark" aria-hidden="true">Y</div>
@@ -2561,6 +3008,7 @@ function viewLogin() {
       <div class="login-tabs" role="tablist" aria-label="其他登录方式">
         <button type="button" class="login-tab" role="tab" data-login-tab="phone" aria-selected="false">手机号</button>
         <button type="button" class="login-tab" role="tab" data-login-tab="email" aria-selected="false">邮箱</button>
+        <button type="button" class="login-tab" role="tab" data-login-tab="password" aria-selected="false">密码</button>
         <button type="button" class="login-tab" role="tab" data-login-tab="wechat" aria-selected="false">微信</button>
       </div>
 
@@ -2570,13 +3018,16 @@ function viewLogin() {
       <div class="login-panel" data-login-panel="email" hidden>
         ${otpFormHtml('email')}
       </div>
+      <div class="login-panel" data-login-panel="password" hidden>
+        ${passwordLoginFormHtml()}
+      </div>
       <div class="login-panel" data-login-panel="wechat" hidden>
         <p class="wechat-tip">在微信客户端内可一键授权，在电脑上可使用微信扫码登录。</p>
         <button class="btn btn-block wechat-btn" id="wechat-login-btn" type="button">微信登录</button>
       </div>
 
       <p class="form-error" id="login-error" role="alert" ${state.authNotice ? '' : 'hidden'}>${escapeHtml(state.authNotice || '')}</p>
-      <p class="login-tip">验证码登录无需设置密码，首次验证会自动创建账号。</p>
+      <p class="login-tip">首次验证会自动注册并随机生成用户名；注册时可选填登录密码，之后可用账号 + 密码登录。</p>
       ${isLocal ? '<p class="login-tip login-tip-warn">当前是本地预览环境，第三方登录与验证码登录需要在已发布的线上域名中完成。</p>' : ''}
       <a class="login-back" href="#/">← 返回首页</a>
     </div>
@@ -2640,6 +3091,8 @@ async function boot() {
   try {
     await bootAuth();
     await Promise.all([refreshRoles(), refreshProfiles(), loadSiteSettings()]);
+    const initResult = await ensureInitialProfile();
+    if (initResult.created) state.pendingSignupUsername = initResult.username;
   } catch (error) {
     console.error('[blog] boot failed', error);
   }
